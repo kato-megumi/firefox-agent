@@ -30,7 +30,7 @@ If step 5 times out, the "finished" line may have changed: `browser_wait {tabId,
 
 ## Model and effort
 
-Only when the user asks for one. The model button reads `Model: <model> <effort>` (for example `Model: Sonnet 5.5 High`). Do this between steps 2 and 3:
+Only when the user asks for one. **What is offered depends on the plan.** This was read on a signed-in organization account; a free or individual plan may show fewer models or no Effort row, and the "Requires usage credits" / "5x or more usage" labels differ by plan. Read the menu on the page and use what it lists; if what the user asked for is not there, say so instead of guessing. The model button reads `Model: <model> <effort>` (for example `Model: Sonnet 5.5 High`). Do this between steps 2 and 3:
 
 1. `browser_click {tabId, name: "Model:"}` opens the menu. It lists the models (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5, plus "More models") and an "Effort" row. Effort is the thinking level: Low, Medium (recommended), High, Extra, Max.
 2. Model: `browser_click {tabId, role: "menuitemradio", name: "Opus 5.5"}`.

@@ -32,7 +32,7 @@ Four tool calls. Status: checked live on 2026-12-17 (signed-in work account): th
 
 ## Model and thinking level
 
-Not controllable here. On a new chat I looked for a model or thinking picker in the box area (with and without text typed), in the "Upload & tools" menu and in the Settings menu, and found none (the tools menu only offers Search Google and Create image/video/music; Settings has Gems, Theme, Media watermark, Location, History). So if the user asks for a specific Gemini model or thinking level, say that this page does not offer it, rather than guessing. If a picker shows up in a future layout it will be a button near the prompt box: find it with `browser_snapshot`, choose by name, confirm, and apply the same rules as the claude skill (only when asked, ask before anything marked as costing credits, restore afterwards).
+Not controllable on the account checked (a signed-in work account). Other Gemini plans (free personal, paid) may show a model or mode picker that this one does not, so look before you say it is missing. On a new chat I looked for a model or thinking picker in the box area (with and without text typed), in the "Upload & tools" menu and in the Settings menu, and found none (the tools menu only offers Search Google and Create image/video/music; Settings has Gems, Theme, Media watermark, Location, History). So if the user asks for a specific Gemini model or thinking level, say that this page does not offer it, rather than guessing. If a picker shows up in a future layout it will be a button near the prompt box: find it with `browser_snapshot`, choose by name, confirm, and apply the same rules as the claude skill (only when asked, ask before anything marked as costing credits, restore afterwards).
 
 ## If something fails
 

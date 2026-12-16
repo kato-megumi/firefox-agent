@@ -67,9 +67,10 @@ Then ask Claude to use the `browser_*` tools (try `browser_status` first).
 `.claude/skills/` holds three Claude Code skills that use these tools to put a question to a chatbot you are
 signed in to, then bring back the answer: `ask-gemini`, `ask-chatgpt`, `ask-claude`. Each is four or five tool
 calls. The site has to be on the allowed list first. They send only the question you gave, because those are
-third-party services. Each file records what was checked on the live site and what was not (ChatGPT was
-signed out when it was written, so that one is mostly untested). They cover choosing a model or effort level
-where the page offers one (claude.ai does, Gemini showed none).
+third-party services. Each file records what was checked on the live site and what was not, and on which kind of account (ChatGPT
+was checked on a Free plan, claude.ai and Gemini on work accounts). They cover choosing a model or effort level
+where the page offers one (claude.ai does, ChatGPT Free has a "Think" toggle, Gemini showed none). What a page
+offers depends on the plan, so the skills tell Claude to read the page rather than assume.
 
 ## Several Claude Code sessions at once
 
