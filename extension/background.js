@@ -1,0 +1,357 @@
+'use strict';
+
+// Background script: keeps a WebSocket open to the local MCP server and executes its commands.
+// Every command is checked against the allowed-sites list *at execution time*.
+
+let ws = null;
+let retryTimer = null;
+const state = { connected: false, lastError: '' };
+const agentTabs = new Set(); // tabs opened by the agent (the only ones it may close)
+
+async function getConfig() {
+  const stored = await browser.storage.local.get(Object.keys(FFA_DEFAULTS));
+  return { ...FFA_DEFAULTS, ...stored };
+}
+
+// ── Connection ───────────────────────────────────────────────────────────────
+
+function setState(connected, lastError = '') {
+  state.connected = connected;
+  state.lastError = lastError;
+  getConfig().then((cfg) => {
+    if (!cfg.enabled) {
+      browser.browserAction.setBadgeText({ text: 'OFF' });
+      browser.browserAction.setBadgeBackgroundColor({ color: '#6b7280' });
+    } else if (connected) {
+      browser.browserAction.setBadgeText({ text: 'ON' });
+      browser.browserAction.setBadgeBackgroundColor({ color: '#2e7d32' });
+    } else {
+      browser.browserAction.setBadgeText({ text: '' });
+    }
+  });
+}
+
+function scheduleRetry(ms = 3000) {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(connect, ms);
+}
+
+async function connect() {
+  clearTimeout(retryTimer);
+  if (ws) {
+    const old = ws;
+    ws = null;
+    try { old.close(); } catch { /* already closed */ }
+  }
+
+  const cfg = await getConfig();
+  if (!cfg.enabled) return setState(false, 'Agent control is switched off.');
+  if (!cfg.token) return setState(false, 'No token set. Paste it in the popup.');
+
+  let sock;
+  try {
+    sock = new WebSocket(`ws://127.0.0.1:${cfg.port}/agent`);
+  } catch (e) {
+    setState(false, e.message);
+    return scheduleRetry();
+  }
+  ws = sock;
+
+  sock.onopen = async () => {
+    let browserInfo = null;
+    try { browserInfo = await browser.runtime.getBrowserInfo(); } catch { /* optional */ }
+    sock.send(JSON.stringify({ type: 'auth', token: cfg.token, browser: browserInfo }));
+  };
+  sock.onmessage = (ev) => onSocketMessage(sock, ev.data);
+  sock.onerror = () => { /* onclose follows */ };
+  sock.onclose = (ev) => {
+    if (ws !== sock) return;
+    ws = null;
+    setState(false, ev.reason || 'MCP server not reachable (is Claude Code running with the browser MCP server?).');
+    // A wrong token or a second browser: back off instead of hammering the server.
+    scheduleRetry(ev.code === 4401 || ev.code === 4409 ? 15000 : 3000);
+  };
+}
+
+async function onSocketMessage(sock, raw) {
+  let msg;
+  try { msg = JSON.parse(raw); } catch { return; }
+
+  if (msg.type === 'ready') {
+    setState(true);
+    return;
+  }
+  if (msg.id === undefined) return;
+
+  try {
+    const result = await handle(msg.method, msg.params || {});
+    sock.send(JSON.stringify({ id: msg.id, result }));
+  } catch (e) {
+    sock.send(JSON.stringify({ id: msg.id, error: (e && e.message) || String(e) }));
+  }
+}
+
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local') connect();
+});
+
+browser.tabs.onRemoved.addListener((tabId) => agentTabs.delete(tabId));
+
+browser.runtime.onMessage.addListener((msg) => {
+  if (msg && msg.type === 'getState') return Promise.resolve({ ...state });
+  if (msg && msg.type === 'reconnect') { connect(); return Promise.resolve({ ok: true }); }
+  return undefined;
+});
+
+// ── Allowed-site enforcement ─────────────────────────────────────────────────
+
+function describeHost(url) {
+  try { return new URL(url).hostname || url; } catch { return url; }
+}
+
+function assertUrlAllowed(url, cfg) {
+  if (!ffaUrlAllowed(url, cfg.allowedHosts)) {
+    throw new Error(
+      `Site "${describeHost(url)}" is not on the allowed list. ` +
+      'Ask the user to open the extension popup and allow it (the agent cannot do this itself).'
+    );
+  }
+}
+
+async function allowedTab(tabId, cfg) {
+  let tab;
+  try { tab = await browser.tabs.get(tabId); } catch { throw new Error(`Tab ${tabId} does not exist. Call browser_tabs for current ids.`); }
+  assertUrlAllowed(tab.url, cfg);
+  return tab;
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+function waitForLoad(tabId, timeout = 15000) {
+  return new Promise((resolve) => {
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      browser.tabs.onUpdated.removeListener(onUpdated);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onUpdated = (id, info) => { if (id === tabId && info.status === 'complete') finish(); };
+    const timer = setTimeout(finish, timeout);
+    browser.tabs.onUpdated.addListener(onUpdated);
+  });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// A frame (iframe) is treated like a tab: its own site must be on the allowed list.
+async function allowedFrame(tabId, frameId, cfg) {
+  let f = null;
+  try { f = await browser.webNavigation.getFrame({ tabId, frameId }); } catch { /* handled below */ }
+  if (!f) throw new Error(`Frame ${frameId} does not exist in tab ${tabId}. Call browser_frames for current ids.`);
+  assertUrlAllowed(f.url, cfg);
+}
+
+async function callContent(tabId, cfg, message, frameId = 0) {
+  await allowedTab(tabId, cfg);
+  if (frameId) await allowedFrame(tabId, frameId, cfg);
+  // Injecting is idempotent: content.js guards against double-initialisation.
+  await browser.tabs.executeScript(tabId, { file: '/content.js', frameId });
+  const res = await browser.tabs.sendMessage(tabId, { __ffAgent: true, ...message }, { frameId });
+  if (res && res.error) throw new Error(res.error);
+  return res;
+}
+
+function originOf(url) {
+  try { return new URL(url).origin; } catch { return '(no url)'; }
+}
+
+async function tabSummary(tabId, cfg) {
+  const t = await browser.tabs.get(tabId);
+  return {
+    tabId: t.id,
+    url: t.url,
+    title: t.title,
+    allowed: ffaUrlAllowed(t.url, cfg.allowedHosts),
+  };
+}
+
+// ── Command handlers ─────────────────────────────────────────────────────────
+
+async function handle(method, p) {
+  const cfg = await getConfig();
+  if (!cfg.enabled) throw new Error('Agent control is switched off in the extension popup.');
+
+  switch (method) {
+    case 'status': {
+      const v = browser.runtime.getManifest().version;
+      return { extensionVersion: v, allowedHosts: cfg.allowedHosts };
+    }
+
+    case 'tabs': {
+      const all = await browser.tabs.query({});
+      const tabs = [];
+      let hidden = 0;
+      for (const t of all) {
+        if (ffaUrlAllowed(t.url, cfg.allowedHosts)) {
+          tabs.push({
+            tabId: t.id, windowId: t.windowId, active: t.active,
+            title: t.title, url: t.url, openedByAgent: agentTabs.has(t.id),
+          });
+        } else {
+          hidden++;
+        }
+      }
+      return { tabs, hiddenTabs: hidden };
+    }
+
+    case 'open': {
+      assertUrlAllowed(p.url, cfg);
+      const tab = await browser.tabs.create({ url: p.url, active: false });
+      agentTabs.add(tab.id);
+      await waitForLoad(tab.id);
+      return tabSummary(tab.id, cfg);
+    }
+
+    case 'navigate': {
+      // A tab the agent opened may leave a not-allowed page (e.g. a login redirect) so it can get
+      // back on track; leaving a page reveals nothing. The target must still be allowed.
+      if (agentTabs.has(p.tabId)) await browser.tabs.get(p.tabId);
+      else await allowedTab(p.tabId, cfg);
+      const loaded = waitForLoad(p.tabId);
+      if (p.url === 'back') await browser.tabs.goBack(p.tabId);
+      else if (p.url === 'forward') await browser.tabs.goForward(p.tabId);
+      else if (p.url === 'reload') await browser.tabs.reload(p.tabId);
+      else {
+        assertUrlAllowed(p.url, cfg);
+        await browser.tabs.update(p.tabId, { url: p.url });
+      }
+      await loaded;
+      return tabSummary(p.tabId, cfg);
+    }
+
+    case 'close': {
+      if (!agentTabs.has(p.tabId)) throw new Error('The agent may only close tabs it opened itself.');
+      await browser.tabs.remove(p.tabId);
+      agentTabs.delete(p.tabId);
+      return { closed: p.tabId };
+    }
+
+    case 'screenshot': {
+      await allowedTab(p.tabId, cfg);
+      const dataUrl = await browser.tabs.captureTab(p.tabId, { format: 'jpeg', quality: 70 });
+      const m = /^data:([^;]+);base64,(.*)$/.exec(dataUrl);
+      if (!m) throw new Error('Unexpected screenshot format');
+      return { mimeType: m[1], data: m[2] };
+    }
+
+    case 'frames': {
+      await allowedTab(p.tabId, cfg);
+      const all = await browser.webNavigation.getAllFrames({ tabId: p.tabId });
+      return {
+        frames: all.filter((f) => !f.errorOccurred).map((f) => {
+          const allowed = ffaUrlAllowed(f.url, cfg.allowedHosts);
+          // Only reveal the full URL (which can carry tokens) for frames on allowed sites.
+          return { frameId: f.frameId, parentFrameId: f.parentFrameId, allowed, url: allowed ? f.url : originOf(f.url) };
+        }),
+      };
+    }
+
+    case 'paginate': {
+      // Click a "next/previous" control repeatedly and collect an excerpt of each page, in one call.
+      // Every step goes through callContent, so the tab/frame allowlist is enforced each time.
+      const { tabId, nextRef, labelRef, from, busyText } = p;
+      const frameId = p.frameId || 0;
+      const clicks = Math.min(Math.max(1, p.count | 0 || 12), 200);
+      const maxChars = Math.min(Math.max(200, p.maxChars | 0 || 1500), 5000);
+      const settleMs = Math.min(Math.max(200, p.settleMs | 0 || 900), 5000);
+      const budget = Math.min(p.timeBudgetMs || 50000, 100000);
+      const started = Date.now();
+      const readPage = async () => (await callContent(tabId, cfg, { cmd: 'text', maxChars: 200000 }, frameId)).text;
+      const tidy = (t) => t.replace(/[ \t\u00a0]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim();
+
+      // Wait until the page text differs from `baseline` (when given) and has stopped changing.
+      const settle = async (baseline, timeout) => {
+        const t0 = Date.now();
+        let last = null;
+        let lastChange = Date.now();
+        for (;;) {
+          let cur = null;
+          try { cur = await readPage(); } catch (e) { if (/not on the allowed list/.test(e.message)) throw e; }
+          if (cur !== null) {
+            if (cur !== last) { last = cur; lastChange = Date.now(); }
+            const busy = busyText && cur.includes(busyText);
+            if (!busy && cur !== baseline && Date.now() - lastChange >= settleMs) return cur;
+          }
+          if (Date.now() - t0 > timeout) return null;
+          await sleep(200);
+        }
+      };
+      const excerpt = async (text) => {
+        let label = null;
+        if (labelRef) { try { label = (await callContent(tabId, cfg, { cmd: 'readValue', ref: labelRef }, frameId)).value; } catch { /* stale ref */ } }
+        let body;
+        if (from) {
+          const i = text.lastIndexOf(from);
+          body = i >= 0 ? text.slice(i) : `(marker "${from}" not found)`;
+        } else body = text;
+        body = tidy(body);
+        return { label, text: body.length > maxChars ? body.slice(0, maxChars) + '…' : body };
+      };
+
+      const results = [];
+      let cur = await settle(null, 15000);
+      if (cur === null) throw new Error('The page never settled (still loading or changing).');
+      if (p.includeCurrent !== false) results.push(await excerpt(cur));
+      let stopped = 'reached the requested count';
+      let done = 0;
+      for (; done < clicks; done++) {
+        if (Date.now() - started > budget) { stopped = 'time budget reached; call again (includeCurrent:false) to continue'; break; }
+        try { await callContent(tabId, cfg, { cmd: 'click', ref: nextRef }, frameId); }
+        catch (e) { stopped = `could not click: ${e.message}`; break; }
+        const next = await settle(cur, 6000);
+        if (next === null) { stopped = 'page stopped changing after the click (reached the end of the range?)'; break; }
+        cur = next;
+        results.push(await excerpt(cur));
+      }
+      return { clicksDone: done, pages: results.length, stoppedBecause: stopped, results };
+    }
+
+    case 'wait': {
+      if (!p.text) {
+        await sleep(Math.min(p.ms || 1000, 15000));
+        return { waited: true };
+      }
+      await allowedTab(p.tabId, cfg);
+      if (p.frameId) await allowedFrame(p.tabId, p.frameId, cfg);
+      const deadline = Date.now() + Math.min(p.timeoutMs || 10000, 60000);
+      for (;;) {
+        try {
+          const r = await callContent(p.tabId, cfg, { cmd: 'hasText', text: p.text }, p.frameId || 0);
+          if (r && r.found) return { found: true };
+        } catch (e) {
+          // The page may be navigating; keep polling until the deadline.
+          if (/not on the allowed list/.test(e.message)) throw e;
+        }
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for text: ${p.text}`);
+        await sleep(400);
+      }
+    }
+
+    case 'snapshot':
+    case 'text':
+    case 'click':
+    case 'type':
+    case 'key':
+    case 'scroll': {
+      const { tabId, frameId, ...rest } = p;
+      return callContent(tabId, cfg, { cmd: method, ...rest }, frameId || 0);
+    }
+
+    default:
+      throw new Error(`Unknown command: ${method}`);
+  }
+}
+
+connect();

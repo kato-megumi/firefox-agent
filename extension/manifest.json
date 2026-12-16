@@ -1,0 +1,26 @@
+{
+  "manifest_version": 2,
+  "name": "Browser Agent Bridge",
+  "version": "0.1.0",
+  "description": "Lets a local MCP server (an AI agent) read and operate tabs, only on sites you explicitly allow.",
+
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browser-agent@mcp.local",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": { "required": ["none"] }
+    }
+  },
+
+  "permissions": ["tabs", "storage", "webNavigation", "<all_urls>"],
+
+  "background": {
+    "scripts": ["config.js", "background.js"],
+    "persistent": true
+  },
+
+  "browser_action": {
+    "default_title": "Browser Agent Bridge",
+    "default_popup": "popup/popup.html"
+  }
+}

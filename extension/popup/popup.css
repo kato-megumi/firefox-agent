@@ -1,0 +1,17 @@
+body { width: 340px; margin: 0; padding: 12px 14px 14px; font: 13px/1.4 system-ui, sans-serif; color: #1f2328; background: #fff; }
+@media (prefers-color-scheme: dark) { body { color: #e6e6e6; background: #1c1b22; } textarea, input[type=number], input[type=password] { background: #2b2a33; color: inherit; border-color: #55545c; } code { background: #2b2a33; } }
+header { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; margin: 14px 0 6px; opacity: .7; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: #9ca3af; flex: none; }
+.dot.on { background: #2e7d32; }
+.dot.warn { background: #d97706; }
+.muted { margin: 4px 0 0; font-size: 12px; opacity: .7; }
+.row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.host { margin: 0 0 6px; font-weight: 600; word-break: break-all; }
+button { width: 100%; padding: 7px 10px; border-radius: 6px; border: 1px solid #8b8b94; background: #f3f4f6; color: #111; cursor: pointer; font: inherit; }
+button:disabled { opacity: .5; cursor: default; }
+button.danger { background: #fee2e2; border-color: #dc2626; }
+textarea, input[type=number], input[type=password] { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #c4c4cc; border-radius: 6px; font: 12px ui-monospace, monospace; }
+label { display: block; margin-top: 6px; }
+label input[type=number] { width: 90px; margin-left: 6px; }
+code { background: #eef0f2; padding: 0 3px; border-radius: 3px; }

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <span id="dot" class="dot"></span>
+    <strong id="status">…</strong>
+  </header>
+  <p id="statusDetail" class="muted"></p>
+
+  <label class="row">
+    <input type="checkbox" id="enabled">
+    <span>Agent control enabled</span>
+  </label>
+
+  <section>
+    <h2>This site</h2>
+    <p id="currentHost" class="host">—</p>
+    <button id="toggleSite" disabled>—</button>
+    <p id="siteNote" class="muted"></p>
+  </section>
+
+  <section>
+    <h2>Allowed sites</h2>
+    <textarea id="allowed" rows="5" spellcheck="false" placeholder="example.com&#10;*.example.com"></textarea>
+    <p class="muted">One per line. <code>*.example.com</code> also covers example.com. The agent can only see and act on these.</p>
+  </section>
+
+  <section>
+    <h2>Connection</h2>
+    <label>Port <input type="number" id="port" min="1024" max="65535"></label>
+    <label>Token <input type="password" id="token" autocomplete="off" placeholder="paste from: node server/index.js --token"></label>
+  </section>
+
+  <script src="../config.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
