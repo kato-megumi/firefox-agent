@@ -40,12 +40,34 @@ Then ask Claude to use the `browser_*` tools (try `browser_status` first).
 | `browser_open` / `browser_close` | Open a background tab / close a tab the agent opened |
 | `browser_navigate` | Go to a URL, or `back` / `forward` / `reload` |
 | `browser_snapshot` | Page outline: headings, text, and every control with a ref like `[e12]` |
-| `browser_text` | Plain visible text |
-| `browser_click` / `browser_type` / `browser_key` / `browser_scroll` | Act on a ref |
+| `browser_text` | Plain visible text; can be limited to one element, or to the text after the last occurrence of a marker |
+| `browser_click` / `browser_type` / `browser_key` / `browser_scroll` | Act on an element, given by ref **or by name** |
 | `browser_screenshot` | JPEG of the visible area |
 | `browser_paginate` | Click a next/previous control N times in one call and collect an excerpt of each page (waits for each page to settle) |
 | `browser_frames` | List a tab's iframes; pass the `frameId` to snapshot/text/click/type/key/scroll/wait to work inside one |
-| `browser_wait` | Wait for text, or for N ms |
+| `browser_wait` | Wait until text appears and/or disappears and/or the page stops changing, and optionally return the text |
+
+### Fewer calls per task
+
+- **By name instead of by ref.** `browser_click`, `browser_type`, `browser_key` and `browser_scroll` take
+  `name` (and optionally `role`) instead of `ref`: `browser_type {name: "Search", text: "…", submit: true}`.
+  No snapshot first. Names are matched against the same controls a snapshot lists (case-insensitive, exact
+  match preferred, else "contains"), so this reaches nothing a snapshot would not show; password and card
+  fields are refused exactly as before. If the element is not there yet it keeps looking for a few seconds.
+  If several match, the error lists them with refs rather than guessing.
+- **Outline in the same call.** `browser_open`, `browser_navigate`, `browser_click`, `browser_type` and
+  `browser_key` accept `snapshot: true` and return the page outline once the page has settled. If the page
+  ended up on a site that is not allowed, the action's result still comes back and the outline is withheld.
+- **Wait, then read.** `browser_wait` takes `text` (appears), `gone` (disappears) and `settleMs` (page text
+  unchanged for that long, i.e. a streamed reply has finished); `read: true` returns the text in the same
+  call, and `from` starts it at the last occurrence of a marker (the newest reply in a chat).
+
+## Skills (ready-made recipes)
+
+`.claude/skills/` holds three Claude Code skills that use these tools to put a question to a chatbot you are
+signed in to, then bring back the answer: `ask-gemini`, `ask-chatgpt`, `ask-claude`. Each is about four tool
+calls. The site has to be on the allowed list first. They ask before sending anything that is not what you
+told them to send, because those are third-party services.
 
 ## Several Claude Code sessions at once
 
@@ -111,7 +133,7 @@ Open the resulting `.xpi` in Zen. The manifest already declares no data collecti
 
 ```sh
 cd server && npm install
-npm run e2e        # real headless Zen + temporary profile + local fixture site; 77 checks
+npm run e2e        # real headless Zen + temporary profile + local fixture site; 100 checks
 npx web-ext@10 lint --source-dir ../extension
 ```
 

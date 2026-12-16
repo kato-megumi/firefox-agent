@@ -163,6 +163,56 @@ async function callContent(tabId, cfg, message, frameId = 0) {
   return res;
 }
 
+// An element addressed by role/name may not exist yet (the page is still rendering): keep looking for a
+// few seconds before giving up. Timers live here, not in the page, because background tabs throttle them.
+const TARGET_WAIT_MS = 4000;
+async function callContentTargeted(tabId, cfg, message, frameId = 0) {
+  const byName = !message.ref && Boolean(message.role || message.name);
+  const deadline = Date.now() + TARGET_WAIT_MS;
+  for (;;) {
+    try {
+      return await callContent(tabId, cfg, message, frameId);
+    } catch (e) {
+      if (!byName || !/^No visible element matches/.test(e.message) || Date.now() > deadline) throw e;
+      await sleep(300);
+    }
+  }
+}
+
+// Wait until the page text has stopped changing for `settleMs` (best effort, gives up after `timeout`).
+// Only an allowed-list failure is an error.
+async function settlePage(tabId, cfg, frameId, { settleMs = 500, timeout = 5000 } = {}) {
+  const t0 = Date.now();
+  await sleep(250); // let a click that starts a navigation actually start it
+  try {
+    if ((await browser.tabs.get(tabId)).status === 'loading') await waitForLoad(tabId, timeout);
+  } catch { /* the tab is gone; the probe below reports it */ }
+  let last = null;
+  let lastChange = Date.now();
+  while (Date.now() - t0 < timeout) {
+    let stamp = null;
+    try { stamp = (await callContent(tabId, cfg, { cmd: 'probe' }, frameId)).stamp; } catch (e) { if (/not on the allowed list/.test(e.message)) throw e; }
+    if (stamp !== null) {
+      if (stamp !== last) { last = stamp; lastChange = Date.now(); }
+      else if (Date.now() - lastChange >= settleMs) return;
+    }
+    await sleep(150);
+  }
+}
+
+// `snapshot: true` on an action returns the page outline in the same call, once the page has settled.
+// The action has already happened by then, so a failure here is reported next to its result, not instead of it.
+async function withSnapshot(p, cfg, result, tabId) {
+  if (!p.snapshot) return result;
+  try {
+    await settlePage(tabId, cfg, p.frameId || 0);
+    const s = await callContent(tabId, cfg, { cmd: 'snapshot' }, p.frameId || 0);
+    return { ...result, snapshot: s.text };
+  } catch (e) {
+    return { ...result, snapshotError: e.message };
+  }
+}
+
 function originOf(url) {
   try { return new URL(url).origin; } catch { return '(no url)'; }
 }
@@ -210,7 +260,7 @@ async function handle(method, p) {
       const tab = await browser.tabs.create({ url: p.url, active: false });
       agentTabs.add(tab.id);
       await waitForLoad(tab.id);
-      return tabSummary(tab.id, cfg);
+      return withSnapshot(p, cfg, await tabSummary(tab.id, cfg), tab.id);
     }
 
     case 'navigate': {
@@ -227,7 +277,7 @@ async function handle(method, p) {
         await browser.tabs.update(p.tabId, { url: p.url });
       }
       await loaded;
-      return tabSummary(p.tabId, cfg);
+      return withSnapshot(p, cfg, await tabSummary(p.tabId, cfg), p.tabId);
     }
 
     case 'close': {
@@ -318,34 +368,62 @@ async function handle(method, p) {
     }
 
     case 'wait': {
-      if (!p.text) {
+      // Conditions, all of which must hold: `text` is on the page, `gone` is not, and the page text has
+      // not changed for `settleMs` (a streaming reply has finished). With none of them: a plain delay.
+      const settleMs = Math.min(Math.max(p.settleMs | 0, 0), 30000);
+      if (!p.text && !p.gone && !settleMs) {
         await sleep(Math.min(p.ms || 1000, 15000));
         return { waited: true };
       }
       await allowedTab(p.tabId, cfg);
-      if (p.frameId) await allowedFrame(p.tabId, p.frameId, cfg);
-      const deadline = Date.now() + Math.min(p.timeoutMs || 10000, 60000);
+      const frameId = p.frameId || 0;
+      if (frameId) await allowedFrame(p.tabId, frameId, cfg);
+      const started = Date.now();
+      const deadline = started + Math.min(p.timeoutMs || 10000, 120000);
+      let last = null;
+      let lastChange = Date.now();
       for (;;) {
+        let r = null;
         try {
-          const r = await callContent(p.tabId, cfg, { cmd: 'hasText', text: p.text }, p.frameId || 0);
-          if (r && r.found) return { found: true };
+          r = await callContent(p.tabId, cfg, { cmd: 'probe', text: p.text, gone: p.gone }, frameId);
         } catch (e) {
           // The page may be navigating; keep polling until the deadline.
           if (/not on the allowed list/.test(e.message)) throw e;
         }
-        if (Date.now() > deadline) throw new Error(`Timed out waiting for text: ${p.text}`);
-        await sleep(400);
+        if (r) {
+          if (r.stamp !== last) { last = r.stamp; lastChange = Date.now(); }
+          if (r.textOk && r.goneOk && Date.now() - lastChange >= settleMs) break;
+        }
+        if (Date.now() > deadline) {
+          const unmet = [
+            p.text && !(r && r.textOk) ? `text to appear: ${p.text}` : null,
+            p.gone && !(r && r.goneOk) ? `text to disappear: ${p.gone}` : null,
+            settleMs && r && r.textOk && r.goneOk ? `the page to stop changing for ${settleMs} ms` : null,
+          ].filter(Boolean).join('; ');
+          throw new Error(`Timed out waiting for ${unmet || 'the page'}.`);
+        }
+        await sleep(settleMs ? 200 : 400);
       }
+      const out = { found: true, waitedMs: Date.now() - started };
+      if (p.read) {
+        out.text = (await callContent(p.tabId, cfg, { cmd: 'text', maxChars: p.maxChars, from: p.from }, frameId)).text;
+      }
+      return out;
     }
 
-    case 'snapshot':
+    case 'snapshot': {
+      const { tabId, frameId, ...rest } = p;
+      return callContent(tabId, cfg, { cmd: method, ...rest }, frameId || 0);
+    }
+
     case 'text':
     case 'click':
     case 'type':
     case 'key':
     case 'scroll': {
-      const { tabId, frameId, ...rest } = p;
-      return callContent(tabId, cfg, { cmd: method, ...rest }, frameId || 0);
+      const { tabId, frameId, snapshot, ...rest } = p;
+      const res = await callContentTargeted(tabId, cfg, { cmd: method, ...rest }, frameId || 0);
+      return withSnapshot({ snapshot, frameId }, cfg, res, tabId);
     }
 
     default:

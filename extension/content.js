@@ -45,6 +45,8 @@
 
   // ── Describing elements ────────────────────────────────────────────────────
 
+  const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+
   function inputRole(el) {
     const t = (el.getAttribute('type') || 'text').toLowerCase();
     if (t === 'hidden') return null;
@@ -226,9 +228,89 @@
     return { text: `${header}\n\n${lines.join('\n')}${tail}` };
   }
 
-  function pageText({ maxChars = 30000 } = {}) {
-    const text = (document.body ? document.body.innerText : '') || '';
-    return { text: text.length > maxChars ? text.slice(0, maxChars) + '\n… (truncated)' : text };
+  // ── Finding an element by role and name instead of by ref ──────────────────
+
+  // The controls a snapshot would list, found by the same rules: same visibility tests, same roles,
+  // same names. So addressing an element by name can never reach anything a snapshot would not show.
+  function controls() {
+    const out = [];
+    const walk = (node) => {
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node;
+      const tag = el.localName;
+      if (SKIP.has(tag) || tag === 'iframe' || tag === 'frame') return;
+      const style = getComputedStyle(el);
+      if (style.display === 'none') return;
+      const role = style.visibility === 'visible' ? roleOf(el, style) : null;
+      if (role && el.getClientRects().length > 0) {
+        out.push({ el, role, name: nameOf(el) });
+        if (role !== 'clickable') return;
+      }
+      for (const child of childrenOf(el)) walk(child);
+    };
+    walk(document.body || document.documentElement);
+    return out;
+  }
+
+  const describe = ({ role, name }) => `${role} "${name}"`;
+  const hasTarget = (t) => Boolean(t && (t.ref || t.role || t.name));
+
+  // Exact (case-insensitive) name matches win; otherwise names that contain the text.
+  function resolveTarget(t) {
+    if (t.ref) return resolve(t.ref);
+    if (!t.role && !t.name) throw new Error('Say which element: a ref (from browser_snapshot) or a name, optionally with a role.');
+    const wantRole = norm(t.role);
+    const wantName = norm(t.name);
+    const all = controls();
+    const ofRole = wantRole ? all.filter((c) => c.role === wantRole) : all;
+    let hits = ofRole;
+    if (wantName) {
+      hits = ofRole.filter((c) => norm(c.name) === wantName);
+      if (!hits.length) hits = ofRole.filter((c) => norm(c.name).includes(wantName));
+    }
+    const label = [t.role && `role "${t.role}"`, t.name && `name "${t.name}"`].filter(Boolean).join(' ');
+    const list = (cs) => cs.slice(0, 10).map((c) => `[${refFor(c.el)}] ${describe(c)}`).join('\n');
+    if (hits.length === 1) return hits[0].el;
+    if (hits.length > 1) {
+      throw new Error(`${hits.length} visible elements match ${label}. Use the ref of the one you want:\n${list(hits)}${hits.length > 10 ? '\n…' : ''}`);
+    }
+    const near = wantRole ? ofRole : all;
+    throw new Error(`No visible element matches ${label}.${near.length ? ` Elements on the page:\n${list(near)}${near.length > 10 ? '\n…' : ''}` : ''}`);
+  }
+
+  // ── Reading ────────────────────────────────────────────────────────────────
+
+  // Whole page, or one element (ref or name/role). `from` keeps only the text starting at the LAST
+  // occurrence of a marker, which is how to read just the newest reply in a chat.
+  function pageText({ maxChars = 30000, from, ref, role, name } = {}) {
+    let text;
+    if (hasTarget({ ref, role, name })) {
+      const el = resolveTarget({ ref, role, name });
+      text = el.innerText ?? el.textContent ?? '';
+    } else {
+      text = (document.body ? document.body.innerText : '') || '';
+    }
+    let note = '';
+    if (from) {
+      const i = text.lastIndexOf(from);
+      if (i >= 0) text = text.slice(i);
+      else note = `(marker "${clip(from, 60)}" not found; it is case-sensitive. Showing the text from the start.)\n`;
+    }
+    return { text: note + (text.length > maxChars ? text.slice(0, maxChars) + '\n… (truncated)' : text) };
+  }
+
+  // Cheap "has anything changed" check for browser_wait: answers the text conditions and returns a
+  // fingerprint of the page text, so the background script never has to pull the whole text over.
+  function probe({ text, gone } = {}) {
+    const body = (document.body ? document.body.innerText : '') || '';
+    let h = 5381;
+    for (let i = 0; i < body.length; i++) h = ((h * 33) ^ body.charCodeAt(i)) | 0;
+    const low = text || gone ? body.toLowerCase() : '';
+    return {
+      textOk: text ? low.includes(String(text).toLowerCase()) : true,
+      goneOk: gone ? !low.includes(String(gone).toLowerCase()) : true,
+      stamp: `${body.length}:${h}`,
+    };
   }
 
   // ── Actions ────────────────────────────────────────────────────────────────
@@ -239,8 +321,12 @@
     }));
   }
 
-  function click({ ref }) {
-    const el = resolve(ref);
+  // What a role/name lookup landed on, so the caller can see it hit the intended element.
+  const matched = (msg, el) => (msg.ref ? undefined : describe({ role: roleOf(el, getComputedStyle(el)) || el.localName, name: nameOf(el) }));
+
+  function click(msg) {
+    const el = resolveTarget(msg);
+    const ref = refFor(el);
     if (el.disabled === true) throw new Error(`Element ${ref} is disabled.`);
     el.scrollIntoView({ block: 'center', inline: 'center' });
     const r = el.getBoundingClientRect();
@@ -256,7 +342,11 @@
 
     const atPoint = document.elementFromPoint(x, y);
     const covered = atPoint && atPoint !== el && !el.contains(atPoint) && !atPoint.contains(el);
-    return { clicked: ref, note: covered ? `Another element (<${atPoint.localName}>) appears to cover this point; the click may not have hit the intended target.` : undefined };
+    return {
+      clicked: ref,
+      matched: matched(msg, el),
+      note: covered ? `Another element (<${atPoint.localName}>) appears to cover this point; the click may not have hit the intended target.` : undefined,
+    };
   }
 
   function fire(el, type, Ctor, init) {
@@ -271,8 +361,10 @@
     }
   }
 
-  function type({ ref, text, append = false, submit = false }) {
-    const el = resolve(ref);
+  function type(msg) {
+    const { text, append = false, submit = false } = msg;
+    const el = resolveTarget(msg);
+    const ref = refFor(el);
     if (isPasswordLike(el)) {
       throw new Error('Refusing to type into a password / card-number / one-time-code field. Ask the user to fill it in themselves.');
     }
@@ -293,7 +385,7 @@
       el.value = hit.value;
       fire(el, 'input', Event, {});
       fire(el, 'change', Event, {});
-      return { ref, selected: clip(hit.textContent, 80) };
+      return { ref, matched: matched(msg, el), selected: clip(hit.textContent, 80) };
     }
 
     if (tag === 'input' || tag === 'textarea') {
@@ -314,7 +406,7 @@
     }
 
     if (submit) submitFrom(el);
-    return { ref, typed: true, submitted: Boolean(submit) };
+    return { ref, matched: matched(msg, el), typed: true, submitted: Boolean(submit) };
   }
 
   const KEYS = {
@@ -323,9 +415,11 @@
     Home: ['Home', 36], End: ['End', 35], PageUp: ['PageUp', 33], PageDown: ['PageDown', 34], ' ': ['Space', 32],
   };
 
-  function key({ key: k, ref }) {
-    const target = ref ? resolve(ref) : (document.activeElement || document.body);
-    if (ref && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  function key(msg) {
+    const { key: k } = msg;
+    const named = hasTarget(msg);
+    const target = named ? resolveTarget(msg) : (document.activeElement || document.body);
+    if (named && typeof target.focus === 'function') target.focus({ preventScroll: true });
     const [code, keyCode] = KEYS[k] || [k.length === 1 ? 'Key' + k.toUpperCase() : k, k.length === 1 ? k.toUpperCase().charCodeAt(0) : 0];
     const init = { key: k, code, keyCode, which: keyCode };
     fire(target, 'keydown', KeyboardEvent, init);
@@ -335,17 +429,18 @@
       if (target.localName === 'input' && !['button', 'submit', 'checkbox', 'radio'].includes(target.type)) submitFrom(target);
       else if (target.localName === 'a' || target.localName === 'button') target.click();
     }
-    return { pressed: k };
+    return { pressed: k, matched: named ? matched(msg, target) : undefined };
   }
 
-  function scroll({ direction = 'down', amount = 600, ref }) {
+  function scroll(msg) {
+    const { direction = 'down', amount = 600 } = msg;
     if (direction === 'to_element') {
-      if (!ref) throw new Error('direction "to_element" needs a ref.');
-      resolve(ref).scrollIntoView({ block: 'center', inline: 'center' });
+      if (!hasTarget(msg)) throw new Error('direction "to_element" needs a ref, or a name.');
+      resolveTarget(msg).scrollIntoView({ block: 'center', inline: 'center' });
     } else {
       const dx = direction === 'left' ? -amount : direction === 'right' ? amount : 0;
       const dy = direction === 'up' ? -amount : direction === 'down' ? amount : 0;
-      (ref ? resolve(ref) : window).scrollBy({ left: dx, top: dy, behavior: 'instant' });
+      (hasTarget(msg) ? resolveTarget(msg) : window).scrollBy({ left: dx, top: dy, behavior: 'instant' });
     }
     const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     return { scrollY: Math.round(window.scrollY), maxScrollY: Math.round(maxScroll) };
@@ -360,14 +455,9 @@
     return { value: clip(v, 200) };
   }
 
-  function hasText({ text }) {
-    const body = document.body ? document.body.innerText : '';
-    return { found: body.toLowerCase().includes(String(text).toLowerCase()) };
-  }
-
   // ── Dispatch ───────────────────────────────────────────────────────────────
 
-  const handlers = { snapshot, text: pageText, click, type, key, scroll, hasText, readValue };
+  const handlers = { snapshot, text: pageText, click, type, key, scroll, probe, readValue };
 
   browser.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.__ffAgent !== true) return undefined;

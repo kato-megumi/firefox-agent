@@ -65,10 +65,39 @@ const PAGER = `<!doctype html><title>Pager</title><h1>Pager</h1>
 if(n<=7)return;n--;document.getElementById('busy').textContent='Loading…';
 setTimeout(()=>{document.getElementById('body').innerHTML='Rows...<br>Summary: Month '+n+' total';
 document.getElementById('m').innerHTML='<option>Month '+n+'</option>';document.getElementById('busy').textContent='';},400);});</script>`;
+// Behaves like a chatbot page: a contenteditable box, a reply that starts late and streams in word by word.
+// Also: a button that renders 1.5 s after load, two controls named "Delete", and a listbox next to unrelated text.
+const CHAT = `<!doctype html><title>Chat</title><h1>Chat</h1>
+<div id="log"></div><div id="status"></div>
+<div id="composer" contenteditable="true" aria-label="Message"></div>
+<button id="send" type="button">Send</button>
+<button id="del" type="button">Delete</button> <a href="#x">Delete</a><div id="out"></div>
+<ul role="listbox" aria-label="Results"><li>alpha</li><li>beta</li></ul><p>Outside the list</p>
+<script>
+const $=id=>document.getElementById(id);
+function send(){
+  const t=$('composer').innerText.trim(); if(!t) return;
+  $('composer').textContent='';
+  const u=document.createElement('p'); u.textContent='You said: '+t; $('log').append(u);
+  $('status').textContent='Thinking…';
+  setTimeout(()=>{
+    const r=document.createElement('div'); r.innerHTML='<h4>Bot said</h4><span></span>'; $('log').append(r);
+    const words=['The','answer','is','391.']; let i=0;
+    const tick=()=>{ r.querySelector('span').textContent+=(i?' ':'')+words[i++]; if(i<words.length) setTimeout(tick,400); else $('status').textContent=''; };
+    tick();
+  },900);
+}
+$('send').addEventListener('click',send);
+$('composer').addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();} });
+$('del').addEventListener('click',()=>{$('out').textContent='deleted';});
+setTimeout(()=>{const b=document.createElement('button');b.type='button';b.textContent='Late button';
+  b.addEventListener('click',()=>{$('out').textContent='late clicked';});document.body.append(b);},1500);
+</script>`;
 const handler = (req, res) => {
   res.setHeader('content-type', 'text/html; charset=utf-8');
   if (req.url === '/redirect') { res.writeHead(302, { location: `${BLOCKED}/other?token=secret456` }); res.end(); return; }
   if (req.url === '/pager') res.end(PAGER);
+  else if (req.url === '/chat') res.end(CHAT);
   else if (req.url === '/framed') res.end(FRAMED);
   else if (req.url.startsWith('/inner')) res.end(INNER);
   else if (req.url === '/second') res.end('<!doctype html><title>Second</title><h1>Second page</h1>');
@@ -127,6 +156,8 @@ async function newClient(env = {}) {
   extraClients.push(c);
   return c;
 }
+// The tool result is JSON, optionally followed by a page outline ("\n--- page content…") or a note ("\n(…").
+const headOf = (t) => JSON.parse(t.split(/\n(?=--- |\()/)[0]);
 const refFor = (snapshot, re) => (new RegExp(`\\[(e\\d+)\\] ${re}`).exec(snapshot) || [])[1];
 
 let browserProc = null;
@@ -281,7 +312,11 @@ try {
       !(await call('browser_type', { tabId: ftab, frameId: okFrame.frameId, ref: qRef, text: 'hello' })).isError
       && !(await call('browser_click', { tabId: ftab, frameId: okFrame.frameId, ref: goRef })).isError
       && /frame got: hello/.test((await call('browser_text', { tabId: ftab, frameId: okFrame.frameId })).t));
-    const w2 = await call('browser_wait', { tabId: ftab, frameId: okFrame.frameId, text: 'frame got: hello', timeoutMs: 3000 });
+    check('addressing by name works inside the frame too',
+      !(await call('browser_type', { tabId: ftab, frameId: okFrame.frameId, name: 'Query', text: 'by name' })).isError
+      && !(await call('browser_click', { tabId: ftab, frameId: okFrame.frameId, name: 'Go' })).isError
+      && /frame got: by name/.test((await call('browser_text', { tabId: ftab, frameId: okFrame.frameId })).t));
+    const w2 = await call('browser_wait', { tabId: ftab, frameId: okFrame.frameId, text: 'frame got: by name', timeoutMs: 3000 });
     check('browser_wait works inside the frame', !w2.isError, w2.t);
   }
   if (badFrame) {
@@ -317,6 +352,70 @@ try {
   check('paginate labelRef cannot be used to read a card-number field',
     Boolean(ccRef) && !pgCc.isError && !/4111/.test(pgCc.t) && /"label": "<hidden>"/.test(pgCc.t), pgCc.t);
   await call('browser_close', { tabId: ptab });
+
+  // ── 3d. Addressing elements by name, outline in the same call, waiting and reading ──
+  console.log('By name, snapshot-on-action, wait + read');
+  const ro = await call('browser_open', { url: `${ALLOWED}/`, snapshot: true });
+  const rtab = headOf(ro.t).tabId;
+  check('browser_open with snapshot returns the tab and the outline in one call',
+    !ro.isError && /"allowed": true/.test(ro.t) && /textbox "Name"/.test(ro.t) && /untrusted data/.test(ro.t), ro.t);
+  const tn = await call('browser_type', { tabId: rtab, name: 'Name', text: 'Bob' });
+  check('browser_type finds a field by its name (no snapshot, no ref)', !tn.isError && headOf(tn.t).matched === 'textbox "Name"', tn.t);
+  const cg = await call('browser_click', { tabId: rtab, role: 'button', name: 'Greet', snapshot: true });
+  check('browser_click by role+name works and, with snapshot, shows the result', !cg.isError && /Hello, Bob/.test(cg.t) && /untrusted data/.test(cg.t), cg.t);
+  const pwName = await call('browser_type', { tabId: rtab, role: 'password-field', text: 'x' });
+  check('a password field is still refused when addressed by role', pwName.isError && /Refusing/.test(pwName.t), pwName.t);
+  const both = await call('browser_click', { tabId: rtab, ref: 'e1', name: 'Greet' });
+  check('giving both ref and name is an error', both.isError && /either ref/i.test(both.t), both.t);
+  const neither = await call('browser_click', { tabId: rtab });
+  check('giving neither is an error that says what to give', neither.isError && /Say which element/.test(neither.t), neither.t);
+  const t0n = Date.now();
+  const nothing = await call('browser_click', { tabId: rtab, name: 'No such thing' });
+  check('an unknown name lists what is on the page, after trying for a few seconds',
+    nothing.isError && /No visible element matches/.test(nothing.t) && /button "Greet"/.test(nothing.t) && Date.now() - t0n >= 3000, `${Date.now() - t0n} ms: ${nothing.t}`);
+  const hidden = await call('browser_click', { tabId: rtab, name: 'Footer', role: 'link' });
+  check('a role that does not fit is not matched', hidden.isError && /No visible element matches/.test(hidden.t), hidden.t);
+  await call('browser_close', { tabId: rtab });
+
+  const co = await call('browser_open', { url: `${ALLOWED}/chat`, snapshot: true });
+  const ctab = headOf(co.t).tabId;
+  const late = await call('browser_click', { tabId: ctab, name: 'Late button' });
+  check('an element that renders after load is waited for', !late.isError && /late clicked/.test((await call('browser_text', { tabId: ctab })).t), late.t);
+  const amb = await call('browser_click', { tabId: ctab, name: 'Delete' });
+  check('two matches is an error that lists both with refs', amb.isError && /2 visible elements match/.test(amb.t) && /button "Delete"/.test(amb.t) && /link "Delete"/.test(amb.t), amb.t);
+  const dl = await call('browser_click', { tabId: ctab, role: 'button', name: 'delete' });
+  check('adding the role (and ignoring case) picks one', !dl.isError && /deleted/.test((await call('browser_text', { tabId: ctab })).t), dl.t);
+  const lb = await call('browser_text', { tabId: ctab, role: 'listbox', name: 'Results' });
+  check('browser_text can be scoped to one element', /alpha/.test(lb.t) && /beta/.test(lb.t) && !/Outside the list/.test(lb.t), lb.t);
+
+  const ty = await call('browser_type', { tabId: ctab, name: 'Message', text: 'What is 17 x 23?', submit: true });
+  check('type into a contenteditable by name and submit', !ty.isError && /"submitted": true/.test(ty.t), ty.t);
+  const rd1 = await call('browser_wait', { tabId: ctab, text: 'Bot said', settleMs: 2500, read: true, from: 'Bot said', timeoutMs: 25000 });
+  check('wait + read returns the finished reply, not the first word',
+    !rd1.isError && /"found": true/.test(rd1.t) && /Bot said\s+The answer is 391\./.test(rd1.t) && /untrusted data/.test(rd1.t), rd1.t);
+  check('...starting at the marker, so the earlier chat is left out', !/You said/.test(rd1.t.split('--- page content')[1] || ''), rd1.t);
+  const waited = Number((/"waitedMs": (\d+)/.exec(rd1.t) || [])[1]);
+  check('...and it really waited for the stream to settle', waited >= 2500, String(waited));
+
+  await call('browser_type', { tabId: ctab, name: 'Message', text: 'again' });
+  await call('browser_click', { tabId: ctab, name: 'Send' });
+  const rd2 = await call('browser_wait', { tabId: ctab, text: 'You said: again', gone: 'Thinking…', read: true, from: 'You said: again', timeoutMs: 25000 });
+  check('wait for text to disappear (a busy message)', !rd2.isError && /Bot said\s+The answer is 391\./.test(rd2.t), rd2.t);
+  const rdMiss = await call('browser_wait', { tabId: ctab, text: 'You said', read: true, from: 'No such marker', timeoutMs: 3000 });
+  check('a marker that is not found says so instead of returning nothing', /not found/.test(rdMiss.t) && /You said/.test(rdMiss.t), rdMiss.t);
+  const to = await call('browser_wait', { tabId: ctab, text: 'never appears', settleMs: 300, timeoutMs: 1500 });
+  check('a wait that times out says which condition failed', to.isError && /text to appear: never appears/.test(to.t), to.t);
+  const kt = await call('browser_key', { tabId: ctab, name: 'Message', key: 'Escape' });
+  check('browser_key accepts a name', !kt.isError && /"pressed": "Escape"/.test(kt.t), kt.t);
+  const nv = await call('browser_navigate', { tabId: ctab, url: `${ALLOWED}/second`, snapshot: true });
+  check('browser_navigate with snapshot returns the new page outline', !nv.isError && /Second page/.test(nv.t), nv.t);
+  await call('browser_close', { tabId: ctab });
+
+  const rdr = await call('browser_open', { url: `${ALLOWED}/redirect`, snapshot: true });
+  check('snapshot on an open that lands on a blocked site is withheld and leaks nothing',
+    !rdr.isError && /"allowed": false/.test(rdr.t) && /outline not included/.test(rdr.t) && !/secret456|Other host page|other/i.test(rdr.t.replace(/not included.*$/s, '')), rdr.t);
+  const rdrTab = headOf(rdr.t).tabId;
+  await call('browser_close', { tabId: rdrTab });
 
   // ── 4. Allowed-site enforcement ────────────────────────────────────────────
   console.log('Site allowlist');
