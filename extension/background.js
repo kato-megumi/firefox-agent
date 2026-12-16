@@ -169,12 +169,11 @@ function originOf(url) {
 
 async function tabSummary(tabId, cfg) {
   const t = await browser.tabs.get(tabId);
-  return {
-    tabId: t.id,
-    url: t.url,
-    title: t.title,
-    allowed: ffaUrlAllowed(t.url, cfg.allowedHosts),
-  };
+  const allowed = ffaUrlAllowed(t.url, cfg.allowedHosts);
+  // A tab can end up on a site that is not allowed (an SSO redirect, "back", "reload"). Its full URL
+  // and title can carry tokens or personal data, so describe it by origin only, as browser_frames does.
+  if (!allowed) return { tabId: t.id, url: originOf(t.url), allowed };
+  return { tabId: t.id, url: t.url, title: t.title, allowed };
 }
 
 // ── Command handlers ─────────────────────────────────────────────────────────

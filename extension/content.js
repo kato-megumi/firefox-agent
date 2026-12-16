@@ -353,6 +353,8 @@
 
   function readValue({ ref }) {
     const el = resolve(ref);
+    // Same rule as snapshots and browser_type: never hand out password / card-number / one-time-code values.
+    if (isPasswordLike(el)) return { value: '<hidden>' };
     const v = (el.localName === 'select' && el.selectedOptions[0]) ? el.selectedOptions[0].textContent
       : ('value' in el && el.type !== 'password' ? el.value : el.textContent);
     return { value: clip(v, 200) };

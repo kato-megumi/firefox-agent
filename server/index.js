@@ -77,6 +77,9 @@ function onConnection(ws) {
   ws.on('message', (data) => {
     let msg;
     try { msg = JSON.parse(data.toString()); } catch { return ws.close(4400, 'bad message'); }
+    // Valid JSON is not necessarily an object: `null` would make the property reads below throw
+    // an uncaught TypeError and take the whole MCP server down (before authentication, too).
+    if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return ws.close(4400, 'bad message');
 
     if (!authed) {
       if (msg.type !== 'auth' || !tokenOk(msg.token)) return ws.close(4401, 'Wrong token. Paste the current one into the extension popup.');

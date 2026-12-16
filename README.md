@@ -92,7 +92,7 @@ Open the resulting `.xpi` in Zen. The manifest already declares no data collecti
 
 ```sh
 cd server && npm install
-npm run e2e        # real headless Zen + temporary profile + local fixture site; 31 checks
+npm run e2e        # real headless Zen + temporary profile + local fixture site; 55 checks
 npx web-ext@10 lint --source-dir ../extension
 ```
 

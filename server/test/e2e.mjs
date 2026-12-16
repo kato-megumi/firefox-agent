@@ -59,6 +59,7 @@ const INNER = `<!doctype html><title>Inner</title><h2>Inside the frame</h2>
 <script>document.getElementById('go').addEventListener('click',()=>{document.getElementById('res').textContent='frame got: '+document.getElementById('q').value;});</script>`;
 const PAGER = `<!doctype html><title>Pager</title><h1>Pager</h1>
 <select id="m" aria-label="Month"><option>Month 10</option></select><button id="prev" type="button">Prev</button>
+<input id="cc" aria-label="Card" autocomplete="cc-number" value="4111111111111111">
 <div id="busy"></div><div id="body">Rows...<br>Summary: Month 10 total</div>
 <script>let n=10;document.getElementById('prev').addEventListener('click',()=>{
 if(n<=7)return;n--;document.getElementById('busy').textContent='Loading…';
@@ -66,6 +67,7 @@ setTimeout(()=>{document.getElementById('body').innerHTML='Rows...<br>Summary: M
 document.getElementById('m').innerHTML='<option>Month '+n+'</option>';document.getElementById('busy').textContent='';},400);});</script>`;
 const handler = (req, res) => {
   res.setHeader('content-type', 'text/html; charset=utf-8');
+  if (req.url === '/redirect') { res.writeHead(302, { location: `${BLOCKED}/other?token=secret456` }); res.end(); return; }
   if (req.url === '/pager') res.end(PAGER);
   else if (req.url === '/framed') res.end(FRAMED);
   else if (req.url.startsWith('/inner')) res.end(INNER);
@@ -137,6 +139,19 @@ try {
   check('rejects a website Origin', (await wsAttempt({ Origin: 'https://evil.example' }, TOKEN)).refused === 403);
   check('rejects a wrong Host header (DNS rebinding)', (await wsAttempt({ Origin: 'moz-extension://x', Host: 'evil.example' }, TOKEN)).refused === 403);
   check('rejects a wrong token', (await wsAttempt({ Origin: 'moz-extension://x' }, 'nope')).closed === 4401);
+  // Valid JSON that is not an object (e.g. `null`) used to throw inside the message handler and kill the server.
+  const rawAttempt = (payload) => new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${BRIDGE_PORT}/agent`, { headers: { Origin: 'moz-extension://x' } });
+    ws.on('open', () => ws.send(payload));
+    ws.on('close', (code) => resolve({ closed: code }));
+    ws.on('error', () => {});
+    setTimeout(() => resolve({ timeout: true }), 4000);
+  });
+  for (const payload of ['null', '[]', '5', '"str"']) {
+    check(`closes cleanly on the non-object message ${payload} (no token needed to send it)`, (await rawAttempt(payload)).closed === 4400);
+  }
+  const alive = await call('browser_status').then((x) => x, () => null);
+  check('server is still running after malformed messages', alive !== null && /Not connected/i.test(alive.t), alive && alive.t);
   const st0 = await call('browser_status');
   check('reports not connected before the browser starts', /Not connected/i.test(st0.t), st0.t);
   const early = await call('browser_tabs');
@@ -264,10 +279,22 @@ try {
     Boolean(pr) && pr.clicksDone === 3 && /stopped changing/.test(pr.stoppedBecause), pg.t);
   const pgBad = await call('browser_paginate', { tabId: ptab, nextRef: 'e9999', count: 2 });
   check('paginate reports a stale/unknown ref instead of looping', !pgBad.isError && /could not click/.test(pgBad.t), pgBad.t);
+  const ccRef = refFor(psnap.t, 'textbox "Card"');
+  check('snapshot hides a card-number field value', /textbox "Card" value=<hidden>/.test(psnap.t) && !/4111/.test(psnap.t), psnap.t);
+  const pgCc = await call('browser_paginate', { tabId: ptab, nextRef: 'e9999', labelRef: ccRef, count: 1 });
+  check('paginate labelRef cannot be used to read a card-number field',
+    Boolean(ccRef) && !pgCc.isError && !/4111/.test(pgCc.t) && /"label": "<hidden>"/.test(pgCc.t), pgCc.t);
   await call('browser_close', { tabId: ptab });
 
   // ── 4. Allowed-site enforcement ────────────────────────────────────────────
   console.log('Site allowlist');
+  // A redirect (think SSO) can land a tab we opened on a site that is not allowed. We must not describe that page.
+  const redir = await call('browser_open', { url: `${ALLOWED}/redirect` });
+  const rd = redir.isError ? null : JSON.parse(redir.t);
+  check('open that redirects to a blocked site is reported as not allowed', Boolean(rd) && rd.allowed === false, redir.t);
+  check('...and reveals only that site\'s origin: no path, query string or title',
+    Boolean(rd) && rd.url === BLOCKED && !('title' in rd) && !/secret456|other/i.test(redir.t), redir.t);
+  if (rd) await call('browser_close', { tabId: rd.tabId });
   const blockedOpen = await call('browser_open', { url: `${BLOCKED}/` });
   check('cannot open a site that is not allowed', blockedOpen.isError && /not on the allowed list/.test(blockedOpen.t), blockedOpen.t);
   const blockedNav = await call('browser_navigate', { tabId, url: `${BLOCKED}/` });
@@ -280,6 +307,11 @@ try {
   check('after leaving for a blocked host, reading the page is refused', stranded.isError && /not on the allowed list/.test(stranded.t), stranded.t);
   const listed = JSON.parse((await call('browser_tabs')).t);
   check('tabs on blocked hosts are hidden from the agent', !listed.tabs.some((t) => t.tabId === tabId) && listed.hiddenTabs >= 1, JSON.stringify(listed));
+
+  const rel = await call('browser_navigate', { tabId, url: 'reload' });
+  const rl = rel.isError ? null : JSON.parse(rel.t);
+  check('reload while stranded on a blocked site does not reveal its URL path or title',
+    Boolean(rl) && rl.allowed === false && rl.url === BLOCKED && !('title' in rl) && !/other/i.test(rel.t), rel.t);
 
   const back = await call('browser_navigate', { tabId, url: 'back' });
   check('agent-opened tab can navigate back to an allowed page', !back.isError && JSON.parse(back.t).allowed === true, back.t);
