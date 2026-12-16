@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // MCP server (stdio) that lets an agent operate a Gecko browser (Zen / Firefox) through the
 // "Browser Agent Bridge" extension. The extension connects *to* this process over a WebSocket
-// bound to 127.0.0.1. IMPORTANT: stdout belongs to the MCP protocol; log to stderr only.
+// bound to 127.0.0.1. Several Claude Code sessions each run a copy of this server; the first one
+// owns that port (the "hub") and the others forward through it, taking over if it exits.
+// IMPORTANT: stdout belongs to the MCP protocol; log to stderr only.
 
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -44,117 +46,321 @@ if (process.argv.includes('--token')) {
 const sha = (s) => crypto.createHash('sha256').update(String(s)).digest();
 const tokenOk = (given) => crypto.timingSafeEqual(sha(given), sha(TOKEN));
 
-// ── Bridge to the extension ──────────────────────────────────────────────────
+// ── Sharing one browser between several Claude Code sessions ─────────────────
+// Every session starts its own copy of this server (that is how stdio MCP servers work), but the
+// browser extension can only connect to one port. So the copies cooperate:
+//   • the first copy to bind the port is the HUB: it talks to the extension and also accepts
+//     connections from the other copies at /proxy;
+//   • every other copy is a PROXY: it forwards its tool calls to the hub.
+// If the hub's session ends, the port frees up, one of the proxies binds it and becomes the new hub
+// (the extension reconnects on its own), and the rest reconnect to that one. All browser-side state
+// (allowed sites, tabs the agent opened, element refs) lives in the extension and survives that.
 
-const bridge = { ws: null, browser: null, pending: new Map(), nextId: 1, bindError: null };
+const HUB_PROTOCOL = 1;
+const HEARTBEAT_MS = Number(process.env.FIREFOX_AGENT_HEARTBEAT_MS || 10000);
+const MAX_PAYLOAD = 64 * 1024 * 1024; // screenshots travel as base64
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function failAllPending(reason) {
-  for (const p of bridge.pending.values()) p.reject(new Error(reason));
-  bridge.pending.clear();
+// Parses a WebSocket message into a plain object, or returns null. Valid JSON is not necessarily an
+// object: `null` used to throw inside a message handler and take the whole MCP server down.
+function parseObject(data) {
+  try {
+    const v = JSON.parse(data.toString());
+    return v !== null && typeof v === 'object' && !Array.isArray(v) ? v : null;
+  } catch { return null; }
 }
 
-const httpServer = http.createServer((_req, res) => { res.writeHead(404).end(); });
-const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
+// Drops dead connections (laptop slept, peer hung) so a stale socket never blocks a new one.
+function heartbeat(ws) {
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  const timer = setInterval(() => {
+    if (ws.isAlive === false) { ws.terminate(); return; }
+    ws.isAlive = false;
+    try { ws.ping(); } catch { /* terminated on the next tick */ }
+  }, HEARTBEAT_MS);
+  timer.unref();
+  ws.on('close', () => clearInterval(timer));
+}
 
-httpServer.on('upgrade', (req, socket, head) => {
-  const refuse = (code, text) => {
-    socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\n\r\n`);
-    socket.destroy();
-  };
-  // Host check defeats DNS-rebinding; Origin check means only extension pages (never a website)
-  // can connect. Browsers set Origin themselves, so a web page cannot fake it.
-  const host = String(req.headers.host || '').toLowerCase();
-  if (host !== `${HOST}:${PORT}` && host !== `localhost:${PORT}`) return refuse(403, 'Forbidden');
-  if (!String(req.headers.origin || '').startsWith('moz-extension://')) return refuse(403, 'Forbidden');
-  if (req.url !== '/agent') return refuse(404, 'Not Found');
-  wss.handleUpgrade(req, socket, head, onConnection);
-});
+// Request/response over a WebSocket: ids, timeouts, and failing everything at once.
+class Rpc {
+  constructor() { this.pending = new Map(); this.nextId = 1; }
 
-function onConnection(ws) {
+  call(ws, payload, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const id = this.nextId++;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for the browser.`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      try { ws.send(JSON.stringify({ id, ...payload })); }
+      catch (e) { this.pending.delete(id); clearTimeout(timer); reject(e); }
+    });
+  }
+
+  settle(msg) { // msg is a reply: { id, result } or { id, error }
+    const entry = this.pending.get(msg.id);
+    if (!entry) return;
+    this.pending.delete(msg.id);
+    if (msg.error) entry.reject(new Error(msg.error));
+    else entry.resolve(msg.result);
+  }
+
+  failAll(reason) {
+    for (const p of this.pending.values()) p.reject(new Error(reason));
+    this.pending.clear();
+  }
+}
+
+const bridge = { ws: null, browser: null }; // the extension's connection (only used while we are the hub)
+const extRpc = new Rpc();                   // requests we sent to the extension
+const hubRpc = new Rpc();                   // requests we sent to the hub (only while we are a proxy)
+const link = { role: 'starting', ws: null, error: null, hubPid: null }; // role: starting | hub | proxy | waiting
+
+const wssExt = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD });
+const wssProxy = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD });
+
+const extensionConnected = () => Boolean(bridge.ws && bridge.ws.readyState === WebSocket.OPEN);
+
+async function extensionCall(method, params, timeoutMs) {
+  if (!extensionConnected()) {
+    throw new Error(
+      'The browser extension is not connected. In Zen, make sure the "Browser Agent Bridge" extension is loaded, ' +
+      'its popup shows "Connected to agent", and the token matches. Run browser_status for details.'
+    );
+  }
+  return extRpc.call(bridge.ws, { method, params }, timeoutMs);
+}
+
+// ── Hub side ─────────────────────────────────────────────────────────────────
+
+function onExtensionConnection(ws) {
   let authed = false;
   const authTimer = setTimeout(() => ws.close(4401, 'auth timeout'), 3000);
 
   ws.on('message', (data) => {
-    let msg;
-    try { msg = JSON.parse(data.toString()); } catch { return ws.close(4400, 'bad message'); }
-    // Valid JSON is not necessarily an object: `null` would make the property reads below throw
-    // an uncaught TypeError and take the whole MCP server down (before authentication, too).
-    if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return ws.close(4400, 'bad message');
+    const msg = parseObject(data);
+    if (!msg) return ws.close(4400, 'bad message');
 
     if (!authed) {
       if (msg.type !== 'auth' || !tokenOk(msg.token)) return ws.close(4401, 'Wrong token. Paste the current one into the extension popup.');
-      if (bridge.ws && bridge.ws.readyState === WebSocket.OPEN) {
+      if (extensionConnected()) {
         return ws.close(4409, 'Another browser is already connected to the agent. Turn it off there first.');
       }
       authed = true;
       clearTimeout(authTimer);
       bridge.ws = ws;
       bridge.browser = msg.browser || null;
-      ws.isAlive = true;
+      heartbeat(ws);
       ws.send(JSON.stringify({ type: 'ready' }));
       log('browser connected', bridge.browser ? `${bridge.browser.name} ${bridge.browser.version}` : '');
       return;
     }
-
-    const entry = bridge.pending.get(msg.id);
-    if (!entry) return;
-    bridge.pending.delete(msg.id);
-    if (msg.error) entry.reject(new Error(msg.error));
-    else entry.resolve(msg.result);
+    extRpc.settle(msg);
   });
 
-  ws.on('pong', () => { ws.isAlive = true; });
   ws.on('error', () => { /* close follows */ });
   ws.on('close', () => {
     clearTimeout(authTimer);
     if (bridge.ws === ws) {
       bridge.ws = null;
       bridge.browser = null;
-      failAllPending('The browser disconnected.');
+      extRpc.failAll('The browser disconnected.');
       log('browser disconnected');
     }
   });
 }
 
-// Drop dead connections (e.g. laptop slept) so a stale socket never blocks a new one.
-setInterval(() => {
-  const ws = bridge.ws;
-  if (!ws) return;
-  if (ws.isAlive === false) { ws.terminate(); return; }
-  ws.isAlive = false;
-  try { ws.ping(); } catch { /* terminated above next tick */ }
-}, 10000).unref();
+// Another copy of this server (another Claude Code session) asking the hub to run browser commands.
+function onProxyConnection(ws) {
+  let authed = false;
+  const authTimer = setTimeout(() => ws.close(4401, 'auth timeout'), 3000);
+  const reply = (obj) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); };
 
-httpServer.on('error', (e) => {
-  bridge.bindError = e.code === 'EADDRINUSE'
-    ? `Port ${PORT} is already in use, most likely by another Claude Code session's browser server. Only one session can control the browser at a time.`
-    : `Could not start the browser bridge: ${e.message}`;
-  log(bridge.bindError);
-});
-httpServer.listen(PORT, HOST, () => log(`listening on ws://${HOST}:${PORT}/agent`));
+  ws.on('message', async (data) => {
+    const msg = parseObject(data);
+    if (!msg) return ws.close(4400, 'bad message');
 
-async function bridgeCall(method, params = {}, timeoutMs = 30000) {
-  if (bridge.bindError) throw new Error(bridge.bindError);
-  const ws = bridge.ws;
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    throw new Error(
-      'The browser extension is not connected. In Zen, make sure the "Browser Agent Bridge" extension is loaded, ' +
-      'its popup shows "Connected to agent", and the token matches. Run browser_status for details.'
-    );
+    if (!authed) {
+      if (msg.type !== 'auth' || !tokenOk(msg.token)) return ws.close(4401, 'Wrong token');
+      authed = true;
+      clearTimeout(authTimer);
+      heartbeat(ws);
+      reply({ type: 'ready', proto: HUB_PROTOCOL, pid: process.pid });
+      log('another session joined');
+      return;
+    }
+
+    if (typeof msg.id !== 'number' || typeof msg.method !== 'string') return;
+    const timeoutMs = Math.min(Math.max(Number(msg.timeoutMs) || 30000, 1000), 180000);
+    try {
+      const result = msg.method === 'hub.status'
+        ? { extensionConnected: extensionConnected(), browser: bridge.browser }
+        : await extensionCall(msg.method, msg.params || {}, timeoutMs);
+      reply({ id: msg.id, result });
+    } catch (e) {
+      reply({ id: msg.id, error: e.message });
+    }
+  });
+
+  ws.on('error', () => { /* close follows */ });
+  ws.on('close', () => clearTimeout(authTimer));
+}
+
+function onUpgrade(req, socket, head) {
+  const refuse = (code, text) => {
+    socket.write(`HTTP/1.1 ${code} ${text}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+  };
+  // Host check defeats DNS-rebinding.
+  const host = String(req.headers.host || '').toLowerCase();
+  if (host !== `${HOST}:${PORT}` && host !== `localhost:${PORT}`) return refuse(403, 'Forbidden');
+
+  if (req.url === '/agent') {
+    // Origin check means only extension pages (never a website) can connect. Browsers set Origin
+    // themselves, so a web page cannot fake it.
+    if (!String(req.headers.origin || '').startsWith('moz-extension://')) return refuse(403, 'Forbidden');
+    return wssExt.handleUpgrade(req, socket, head, onExtensionConnection);
   }
-  return new Promise((resolve, reject) => {
-    const id = bridge.nextId++;
-    const timer = setTimeout(() => {
-      bridge.pending.delete(id);
-      reject(new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for the browser.`));
-    }, timeoutMs);
-    bridge.pending.set(id, {
-      resolve: (v) => { clearTimeout(timer); resolve(v); },
-      reject: (e) => { clearTimeout(timer); reject(e); },
+  if (req.url === '/proxy') {
+    // Sibling servers are plain programs and send no Origin. Every browser sends one, so neither a
+    // website nor an extension can ever open this socket (and it still needs the token).
+    if (req.headers.origin !== undefined) return refuse(403, 'Forbidden');
+    return wssProxy.handleUpgrade(req, socket, head, onProxyConnection);
+  }
+  return refuse(404, 'Not Found');
+}
+
+// Resolves { listening: true } if this process now owns the port, { listening: false } if somebody
+// else does, or { listening: false, fatal } for any other failure.
+function tryListen() {
+  return new Promise((resolve) => {
+    const srv = http.createServer((_req, res) => { res.writeHead(404).end(); });
+    srv.on('upgrade', onUpgrade);
+    const onError = (e) => resolve(e.code === 'EADDRINUSE' ? { listening: false } : { listening: false, fatal: e.message });
+    srv.once('error', onError);
+    srv.listen(PORT, HOST, () => {
+      srv.removeListener('error', onError);
+      srv.on('error', (e) => log('bridge server error:', e.message));
+      resolve({ listening: true });
     });
-    ws.send(JSON.stringify({ id, method, params }));
   });
 }
+
+function becomeHub() {
+  link.role = 'hub';
+  link.error = null;
+  log(`listening on ws://${HOST}:${PORT}/agent (hub: other sessions can share this browser)`);
+}
+
+// ── Proxy side ───────────────────────────────────────────────────────────────
+
+// Resolves with an authenticated socket to the hub, or rejects with the reason it is not one.
+function connectToHub() {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws://${HOST}:${PORT}/proxy`, { maxPayload: MAX_PAYLOAD });
+    let ready = false;
+    const fail = (why) => { clearTimeout(timer); reject(new Error(why)); try { ws.terminate(); } catch { /* gone */ } };
+    const timer = setTimeout(() => fail('it did not answer'), 5000);
+
+    ws.on('unexpected-response', (_req, res) => { res.resume(); fail(`it answered HTTP ${res.statusCode}`); });
+    ws.on('error', (e) => { if (!ready) fail(e.message); });
+    ws.on('close', (code) => { if (!ready) fail(`it closed the connection (${code})`); });
+    ws.on('open', () => ws.send(JSON.stringify({ type: 'auth', token: TOKEN })));
+    ws.on('message', (data) => {
+      const msg = parseObject(data);
+      if (!msg) return;
+      if (!ready) {
+        if (msg.type === 'ready' && msg.proto === HUB_PROTOCOL) {
+          ready = true;
+          clearTimeout(timer);
+          link.hubPid = msg.pid;
+          heartbeat(ws);
+          resolve(ws);
+        } else {
+          fail('it is not a compatible hub');
+        }
+        return;
+      }
+      hubRpc.settle(msg);
+    });
+  });
+}
+
+// Keeps this process attached to the browser for as long as it lives: become the hub when the port
+// is free, otherwise follow whoever is, and start over whenever the hub goes away.
+async function superviseLink(firstAttempt) {
+  let attempt = firstAttempt;
+  for (;;) {
+    const r = attempt || await tryListen();
+    attempt = null;
+    if (r.listening) return becomeHub();
+
+    if (r.fatal) {
+      link.role = 'waiting';
+      link.error = `Could not start the browser bridge: ${r.fatal}`;
+      await sleep(5000);
+      continue;
+    }
+
+    let ws;
+    try {
+      ws = await connectToHub();
+    } catch (e) {
+      link.role = 'waiting';
+      link.error = link.hubPid
+        ? `The shared browser server (pid ${link.hubPid}) is not responding (${e.message}). It still holds port ${PORT}: end the Claude Code session that runs it (or kill that process) and this session takes over automatically.`
+        : `Port ${PORT} is in use by a program this session cannot share the browser through (${e.message}). ` +
+          'Most likely an older copy of this server in another Claude Code session: end that session and this one takes over automatically.';
+      await sleep(2000 + Math.random() * 1000);
+      continue;
+    }
+
+    link.role = 'proxy';
+    link.ws = ws;
+    link.error = null;
+    log(`sharing the browser through the hub (pid ${link.hubPid})`);
+    await new Promise((done) => (ws.readyState === WebSocket.CLOSED ? done() : ws.once('close', done)));
+
+    link.ws = null;
+    link.role = 'waiting';
+    link.error = 'The shared browser server went away. Another session is taking over; try again in a few seconds.';
+    hubRpc.failAll(`The shared browser server (pid ${link.hubPid}) went away or stopped responding. Another session is taking over; try again in a few seconds.`);
+    log('the hub went away; trying to take over');
+    await sleep(Math.random() * 300); // spread out the sessions that race for the port
+  }
+}
+
+// A session's very first tool call can arrive before it has joined the hub (that takes a few ms, and
+// up to 5 s if the hub is slow to answer). Wait for the link to be decided instead of failing.
+async function linkSettled() {
+  for (let i = 0; i < 120 && link.role === 'starting'; i++) await sleep(50);
+}
+
+// What the tools call. Works the same whether this process is the hub or a proxy.
+async function bridgeCall(method, params = {}, timeoutMs = 30000) {
+  await linkSettled();
+  if (link.role === 'hub') return extensionCall(method, params, timeoutMs);
+  if (link.role === 'proxy' && link.ws && link.ws.readyState === WebSocket.OPEN) {
+    return hubRpc.call(link.ws, { method, params, timeoutMs }, timeoutMs + 5000);
+  }
+  throw new Error(link.error || 'The browser bridge is still starting. Try again in a moment.');
+}
+
+async function connectionInfo() {
+  if (link.role === 'hub') return { connected: extensionConnected(), browser: bridge.browser };
+  const s = await bridgeCall('hub.status', {}, 5000);
+  return { connected: s.extensionConnected, browser: s.browser };
+}
+
+const firstAttempt = await tryListen();
+if (firstAttempt.listening) becomeHub();
+else superviseLink(firstAttempt).catch((e) => log('bridge supervisor stopped:', e.message));
 
 // ── MCP tools ────────────────────────────────────────────────────────────────
 
@@ -183,10 +389,12 @@ tool('browser_status',
   'Check whether the browser extension is connected, and which sites the user has allowed. Call this first if anything fails.',
   {},
   async () => {
-    if (bridge.bindError) return text(bridge.bindError);
-    if (!bridge.ws) return text('Not connected. Load the "Browser Agent Bridge" extension in Zen and check its popup (token + "Agent control enabled").');
+    await linkSettled();
+    if (link.role !== 'hub' && link.role !== 'proxy') return text(link.error || 'The browser bridge is still starting. Try again in a moment.');
+    const { connected, browser } = await connectionInfo();
+    if (!connected) return text('Not connected. Load the "Browser Agent Bridge" extension in Zen and check its popup (token + "Agent control enabled").');
     const s = await bridgeCall('status');
-    return json({ connected: true, browser: bridge.browser, ...s });
+    return json({ connected: true, session: link.role === 'hub' ? 'hub' : 'shared via hub', browser, ...s });
   });
 
 tool('browser_tabs',
@@ -311,3 +519,8 @@ tool('browser_wait',
 
 await server.connect(new StdioServerTransport());
 log('MCP server ready');
+
+// The SDK's stdio transport does not notice when the client goes away, and the listening socket
+// would keep this process alive forever. A hub that outlived its session would hold the port for
+// good and block the takeover, so exit as soon as the session ends.
+process.stdin.on('end', () => process.exit(0));

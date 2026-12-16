@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
@@ -107,10 +107,25 @@ await client.connect(new StdioClientTransport({
   stderr: 'pipe',
 }));
 
-async function call(name, args = {}) {
-  const r = await client.callTool({ name, arguments: args });
+async function callOn(cl, name, args = {}) {
+  const r = await cl.callTool({ name, arguments: args });
   const t = (r.content || []).map((c) => (c.type === 'text' ? c.text : `[${c.type}]`)).join('\n');
   return { r, t, isError: Boolean(r.isError) };
+}
+const call = (name, args = {}) => callOn(client, name, args);
+
+// More copies of the server, as if more Claude Code sessions had started.
+const extraClients = [];
+async function newClient(env = {}) {
+  const c = new Client({ name: 'e2e-extra', version: '0.0.0' });
+  await c.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(root, 'server', 'index.js')],
+    env: { ...process.env, FIREFOX_AGENT_PORT: String(BRIDGE_PORT), FIREFOX_AGENT_TOKEN: TOKEN, ...env },
+    stderr: 'pipe',
+  }));
+  extraClients.push(c);
+  return c;
 }
 const refFor = (snapshot, re) => (new RegExp(`\\[(e\\d+)\\] ${re}`).exec(snapshot) || [])[1];
 
@@ -152,6 +167,23 @@ try {
   }
   const alive = await call('browser_status').then((x) => x, () => null);
   check('server is still running after malformed messages', alive !== null && /Not connected/i.test(alive.t), alive && alive.t);
+
+  // The hub also lets the other sessions' servers join at /proxy. No browser may use that door, and it needs the token.
+  const proxyAttempt = (headers, payload) => new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${BRIDGE_PORT}/proxy`, { headers });
+    ws.on('unexpected-response', (_q, res) => resolve({ refused: res.statusCode }));
+    ws.on('open', () => ws.send(payload));
+    ws.on('close', (code) => resolve({ closed: code }));
+    ws.on('error', () => {});
+    setTimeout(() => resolve({ timeout: true }), 4000);
+  });
+  const goodAuth = JSON.stringify({ type: 'auth', token: TOKEN });
+  check('/proxy refuses any browser (extension Origin)', (await proxyAttempt({ Origin: 'moz-extension://x' }, goodAuth)).refused === 403);
+  check('/proxy refuses a website Origin', (await proxyAttempt({ Origin: 'https://evil.example' }, goodAuth)).refused === 403);
+  check('/proxy refuses a wrong Host header (DNS rebinding)', (await proxyAttempt({ Host: 'evil.example' }, goodAuth)).refused === 403);
+  check('/proxy rejects a wrong token', (await proxyAttempt({}, JSON.stringify({ type: 'auth', token: 'nope' }))).closed === 4401);
+  check('/proxy rejects commands sent before authenticating', (await proxyAttempt({}, JSON.stringify({ id: 1, method: 'tabs' }))).closed === 4401);
+  check('/proxy closes cleanly on a non-object message', (await proxyAttempt({}, 'null')).closed === 4400);
   const st0 = await call('browser_status');
   check('reports not connected before the browser starts', /Not connected/i.test(st0.t), st0.t);
   const early = await call('browser_tabs');
@@ -323,12 +355,103 @@ try {
   check('browser_close closes an agent-opened tab', !closed.isError, closed.t);
   const after = JSON.parse((await call('browser_tabs')).t);
   check('closed tab is gone', !after.tabs.some((t) => t.tabId === tabId));
+
+  // ── 5. Several sessions, one browser ───────────────────────────────────────
+  console.log('Shared browser (a second session)');
+  const clientB = await newClient(); // same port, already taken by `client`'s server => joins as a proxy
+  const stB = await callOn(clientB, 'browser_status');
+  check('a second session shares the browser instead of failing on the busy port', !stB.isError && /"connected": true/.test(stB.t), stB.t);
+  check('...and reports that it goes through the first session', /"session": "shared via hub"/.test(stB.t), stB.t);
+  check('the first session reports itself as the hub', /"session": "hub"/.test((await call('browser_status')).t));
+
+  const oB = await callOn(clientB, 'browser_open', { url: `${ALLOWED}/second` });
+  const tabB = oB.isError ? null : JSON.parse(oB.t).tabId;
+  check('a session can open a tab through the hub', tabB !== null, oB.t);
+  const readA = await call('browser_text', { tabId: tabB });
+  check('a tab opened by one session can be read from the other', /Second page/.test(readA.t), readA.t);
+  const burst = await Promise.all([
+    call('browser_text', { tabId: tabB }), callOn(clientB, 'browser_text', { tabId: tabB }),
+    call('browser_snapshot', { tabId: tabB }), callOn(clientB, 'browser_snapshot', { tabId: tabB }),
+  ]);
+  check('simultaneous calls from both sessions all succeed', burst.every((x) => !x.isError && /Second page/.test(x.t)),
+    burst.map((x) => x.t.slice(0, 80)).join(' | '));
+  const errB = await callOn(clientB, 'browser_open', { url: `${BLOCKED}/` });
+  check('an error from the browser comes back through the hub unchanged', errB.isError && /not on the allowed list/.test(errB.t), errB.t);
+  const shotB = await callOn(clientB, 'browser_screenshot', { tabId: tabB });
+  check('a screenshot (a large reply) passes through the hub', Boolean(shotB.r.content.find((c) => c.type === 'image')), shotB.t);
+  await callOn(clientB, 'browser_close', { tabId: tabB });
+
+  // ── 6. The hub's session ends ──────────────────────────────────────────────
+  console.log('Failover (the hub session ends)');
+  const survivor = JSON.parse((await call('browser_open', { url: `${ALLOWED}/second` })).t).tabId; // opened via the hub
+  await client.close(); // the first session ends; its server, the hub, exits
+  let takeover = null;
+  for (let i = 0; i < 40 && !takeover; i++) {
+    await sleep(1000);
+    const s = await callOn(clientB, 'browser_status').catch(() => null);
+    if (s && /"connected": true/.test(s.t) && /"session": "hub"/.test(s.t)) takeover = s;
+  }
+  check('when the hub session ends, the other session takes over and the browser reconnects to it', Boolean(takeover));
+  const stillKnown = await callOn(clientB, 'browser_close', { tabId: survivor });
+  check('tabs opened through the old hub are still the agent\'s to close (state lives in the extension)', !stillKnown.isError, stillKnown.t);
+
+  const clientC = await newClient();
+  const stC = await callOn(clientC, 'browser_status');
+  check('a session started after the takeover joins the new hub', /"connected": true/.test(stC.t) && /shared via hub/.test(stC.t), stC.t);
+  const oC = await callOn(clientC, 'browser_open', { url: `${ALLOWED}/second` });
+  const tabC = oC.isError ? null : JSON.parse(oC.t).tabId;
+  check('...and can drive the browser', tabC !== null && /Second page/.test((await callOn(clientC, 'browser_text', { tabId: tabC })).t), oC.t);
+  if (tabC !== null) await callOn(clientC, 'browser_close', { tabId: tabC });
+
+  // ── 7. The port is held by something that is not a hub ─────────────────────
+  console.log('Port held by another program');
+  const FOREIGN_PORT = 17658;
+  const foreign = http.createServer((_req, res) => res.end('not a hub'));
+  await new Promise((r) => foreign.listen(FOREIGN_PORT, '127.0.0.1', r));
+  const clientF = await newClient({ FIREFOX_AGENT_PORT: String(FOREIGN_PORT) });
+  const stF = await callOn(clientF, 'browser_status');
+  check('a port held by a program that is not a hub gives a clear message', /in use by a program this session cannot share/.test(stF.t), stF.t);
+  const tabsF = await callOn(clientF, 'browser_tabs');
+  check('tools fail with that same message instead of hanging', tabsF.isError && /in use by a program/.test(tabsF.t), tabsF.t);
+  foreign.closeAllConnections();
+  await new Promise((r) => foreign.close(r));
+  let tookOver = false;
+  for (let i = 0; i < 20 && !tookOver; i++) {
+    await sleep(1000);
+    tookOver = /Not connected/.test((await callOn(clientF, 'browser_status')).t);
+  }
+  check('once that port is free, the waiting session takes it over as hub', tookOver);
+
+  // ── 8. A hub that stops answering ──────────────────────────────────────────
+  console.log('Hub that stops answering');
+  const HUNG_PORT = 17659;
+  // Speaks just enough of the hub protocol to be joined, then never answers anything, not even pings.
+  const hung = new WebSocketServer({ host: '127.0.0.1', port: HUNG_PORT, autoPong: false });
+  hung.on('connection', (ws) => {
+    ws.on('error', () => {});
+    ws.on('message', (d) => {
+      try { if (JSON.parse(d.toString()).type === 'auth') ws.send(JSON.stringify({ type: 'ready', proto: 1, pid: 4242 })); } catch { /* ignore */ }
+    });
+  });
+  const clientH = await newClient({ FIREFOX_AGENT_PORT: String(HUNG_PORT), FIREFOX_AGENT_HEARTBEAT_MS: '400' });
+  let hungCall = null;
+  let t0 = 0;
+  for (let i = 0; i < 20; i++) { // the first calls may land before the session has joined
+    t0 = Date.now();
+    hungCall = await callOn(clientH, 'browser_tabs');
+    if (!/still starting/.test(hungCall.t)) break;
+    await sleep(250);
+  }
+  check('a hub that stops answering fails the call quickly, not after the 30 s timeout',
+    hungCall.isError && /went away or stopped responding/.test(hungCall.t) && Date.now() - t0 < 8000, `${Date.now() - t0} ms: ${hungCall.t}`);
+  hung.close();
 } catch (e) {
   failed++;
   console.log(`  ✗ aborted: ${e.message}`);
 } finally {
   stopBrowser();
   await client.close().catch(() => {});
+  for (const c of extraClients) await c.close().catch(() => {});
   fixtures.forEach((s) => s.close());
   console.log(`\n${passed} passed, ${failed} failed   (logs: ${tmp})`);
   process.exit(failed ? 1 : 0);

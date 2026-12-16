@@ -47,6 +47,18 @@ Then ask Claude to use the `browser_*` tools (try `browser_status` first).
 | `browser_frames` | List a tab's iframes; pass the `frameId` to snapshot/text/click/type/key/scroll/wait to work inside one |
 | `browser_wait` | Wait for text, or for N ms |
 
+## Several Claude Code sessions at once
+
+Every session starts its own copy of the server, but the extension can only connect to one port. So the
+copies cooperate: the first one to bind the port is the **hub** (it talks to the extension); the others
+join it at `/proxy` and forward their tool calls through it. `browser_status` tells you which you are
+(`"session": "hub"` or `"shared via hub"`).
+
+If the hub's session ends, another session takes over the port within a few seconds and the extension
+reconnects on its own. Calls in flight at that moment fail with a "went away, try again" error (clicks and
+typing are not retried automatically, since they may already have happened). Nothing is lost on the browser
+side: the allowed sites, the tabs the agent opened and the element refs all live in the extension and the page.
+
 ## Safety model
 
 The extension can see every site you are logged in to, so it is deliberately restrictive:
@@ -58,6 +70,8 @@ The extension can see every site you are logged in to, so it is deliberately res
 - **Localhost only, authenticated.** The server binds `127.0.0.1`, accepts only connections whose
   `Origin` is a browser extension (websites cannot forge this) and whose `Host` is localhost
   (DNS-rebinding), and requires the shared token, which lives in `~/.config/firefox-agent/token` (mode 600).
+- **Sessions join through `/proxy`.** That door refuses any connection that carries an `Origin` header (every
+  browser sends one, so no website and no extension can use it), checks `Host`, and needs the same token.
 - **No passwords.** `browser_type` refuses password, card-number and one-time-code fields, and
   snapshots never print their values. Sign in yourself, then hand over.
 - **Login redirects.** If an SSO redirect lands on a site that is not allowed, the agent is locked out
@@ -71,8 +85,13 @@ The extension can see every site you are logged in to, so it is deliberately res
 
 - Iframe content is not in the top-level snapshot (an `[iframe …]` line marks where it is). Use `browser_frames` and pass `frameId`. Each frame's own site must be on the allowed list, so apps that render in a different host (e.g. Salesforce managed packages on `*.vf.force.com`) need that host added in the popup. Open shadow DOM is traversed.
 - Clicks and keys are synthetic events; a few sites ignore those. `browser_key` supports single keys, not combos.
-- One browser and one Claude Code session can drive the bridge at a time (port 17655; change with
-  `FIREFOX_AGENT_PORT` on the server and *Port* in the popup).
+- One browser at a time (port 17655; change with `FIREFOX_AGENT_PORT` on the server and *Port* in the popup,
+  and use the same port in every session). Sessions share the same tabs and the same allowlist: one session
+  can close a tab another opened, and two sessions driving the same page at once can step on each other.
+- A hub that is stuck rather than ended still holds the port; the other sessions say it is not responding and
+  the way out is to end that session. Copies of this server from before sharing existed cannot be joined
+  either: a session started next to one reports the port as in use by a program it cannot share through, and
+  takes over automatically once that copy exits.
 - The popup UI is plain and was checked by reading, not by automated tests (the tools cannot open extension pages).
 
 ## Making it permanent
@@ -92,7 +111,7 @@ Open the resulting `.xpi` in Zen. The manifest already declares no data collecti
 
 ```sh
 cd server && npm install
-npm run e2e        # real headless Zen + temporary profile + local fixture site; 55 checks
+npm run e2e        # real headless Zen + temporary profile + local fixture site; 77 checks
 npx web-ext@10 lint --source-dir ../extension
 ```
 
