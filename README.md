@@ -65,9 +65,11 @@ Then ask Claude to use the `browser_*` tools (try `browser_status` first).
 ## Skills (ready-made recipes)
 
 `.claude/skills/` holds three Claude Code skills that use these tools to put a question to a chatbot you are
-signed in to, then bring back the answer: `ask-gemini`, `ask-chatgpt`, `ask-claude`. Each is about four tool
-calls. The site has to be on the allowed list first. They ask before sending anything that is not what you
-told them to send, because those are third-party services.
+signed in to, then bring back the answer: `ask-gemini`, `ask-chatgpt`, `ask-claude`. Each is four or five tool
+calls. The site has to be on the allowed list first. They send only the question you gave, because those are
+third-party services. Each file records what was checked on the live site and what was not (ChatGPT was
+signed out when it was written, so that one is mostly untested). They cover choosing a model or effort level
+where the page offers one (claude.ai does, Gemini showed none).
 
 ## Several Claude Code sessions at once
 
@@ -136,5 +138,9 @@ cd server && npm install
 npm run e2e        # real headless Zen + temporary profile + local fixture site; 100 checks
 npx web-ext@10 lint --source-dir ../extension
 ```
+
+After you change extension code, reload the extension in `about:debugging` (and reconnect the MCP server). Zen
+serves a temporary add-on's files from disk, so until you do, new pages get the new content script while the
+background script is still the old one, and calls between them fail (a wait then reports the last error).
 
 `npm run e2e` never touches your own Zen profile or the internet. Use `-- --browser <path>` to test another Gecko binary.

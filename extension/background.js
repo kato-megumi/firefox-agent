@@ -179,6 +179,11 @@ async function callContentTargeted(tabId, cfg, message, frameId = 0) {
   }
 }
 
+// While polling a page that may be navigating, most errors are just "not ready yet". These are not:
+// a site that is not allowed, and a content script that does not know the command (the extension was
+// updated on disk but not reloaded, so background and content scripts are different versions).
+const fatalForPolling = (e) => /not on the allowed list|Unknown content command/.test(e.message);
+
 // Wait until the page text has stopped changing for `settleMs` (best effort, gives up after `timeout`).
 // Only an allowed-list failure is an error.
 async function settlePage(tabId, cfg, frameId, { settleMs = 500, timeout = 5000 } = {}) {
@@ -191,7 +196,7 @@ async function settlePage(tabId, cfg, frameId, { settleMs = 500, timeout = 5000 
   let lastChange = Date.now();
   while (Date.now() - t0 < timeout) {
     let stamp = null;
-    try { stamp = (await callContent(tabId, cfg, { cmd: 'probe' }, frameId)).stamp; } catch (e) { if (/not on the allowed list/.test(e.message)) throw e; }
+    try { stamp = (await callContent(tabId, cfg, { cmd: 'probe' }, frameId)).stamp; } catch (e) { if (fatalForPolling(e)) throw e; }
     if (stamp !== null) {
       if (stamp !== last) { last = stamp; lastChange = Date.now(); }
       else if (Date.now() - lastChange >= settleMs) return;
@@ -382,13 +387,15 @@ async function handle(method, p) {
       const deadline = started + Math.min(p.timeoutMs || 10000, 120000);
       let last = null;
       let lastChange = Date.now();
+      let lastError = '';
       for (;;) {
         let r = null;
         try {
           r = await callContent(p.tabId, cfg, { cmd: 'probe', text: p.text, gone: p.gone }, frameId);
         } catch (e) {
           // The page may be navigating; keep polling until the deadline.
-          if (/not on the allowed list/.test(e.message)) throw e;
+          if (fatalForPolling(e)) throw e;
+          lastError = e.message;
         }
         if (r) {
           if (r.stamp !== last) { last = r.stamp; lastChange = Date.now(); }
@@ -400,7 +407,7 @@ async function handle(method, p) {
             p.gone && !(r && r.goneOk) ? `text to disappear: ${p.gone}` : null,
             settleMs && r && r.textOk && r.goneOk ? `the page to stop changing for ${settleMs} ms` : null,
           ].filter(Boolean).join('; ');
-          throw new Error(`Timed out waiting for ${unmet || 'the page'}.`);
+          throw new Error(`Timed out waiting for ${unmet || 'the page'}.${lastError ? ` The page could not be read: ${lastError}` : ''}`);
         }
         await sleep(settleMs ? 200 : 400);
       }
