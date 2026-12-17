@@ -457,7 +457,33 @@
 
   // ── Dispatch ───────────────────────────────────────────────────────────────
 
-  const handlers = { snapshot, text: pageText, click, type, key, scroll, probe, readValue };
+  function rect(msg) {
+    const r = resolveTarget(msg).getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  }
+
+  function metrics() {
+    return { innerWidth: window.innerWidth, innerHeight: window.innerHeight, dpr: window.devicePixelRatio };
+  }
+
+  function src(msg) {
+    const el = resolveTarget(msg);
+    const node = el.tagName === 'IMG' ? el : el.querySelector('img');
+    const target = node || el;
+    return { src: target.getAttribute('src') || target.getAttribute('href') || '' };
+  }
+
+  // blob: URLs live in the page realm only, so the bytes must be read here, not from background.
+  async function fetchBlob(msg) {
+    const res = await fetch(msg.url);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    let acc = '';
+    for (let i = 0; i < buf.length; i += 0x8000) acc += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    return { mimeType: (res.headers.get('content-type') || '').split(';')[0].trim(), data: btoa(acc), bytes: buf.length };
+  }
+
+  const handlers = { snapshot, text: pageText, click, type, key, scroll, probe, readValue, rect, metrics, src, fetchBlob };
 
   browser.runtime.onMessage.addListener((msg) => {
     if (!msg || msg.__ffAgent !== true) return undefined;

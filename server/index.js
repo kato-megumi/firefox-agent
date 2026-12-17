@@ -552,11 +552,58 @@ tool('browser_scroll',
   });
 
 tool('browser_screenshot',
-  'Take a screenshot of the visible area of a tab.',
-  { tabId },
-  async ({ tabId }) => {
-    const r = await bridgeCall('screenshot', { tabId }, 45000);
+  'Take a screenshot of the visible area of a tab. With maxWidth, downscale the result so it fits image ingest; ' +
+  'with clipRef or clip, crop to a snapshot element or a CSS-px box in the main frame instead of the whole viewport.',
+  {
+    tabId,
+    maxWidth: z.number().int().min(64).max(4096).optional().describe('Downscale so the image width is at most this many pixels (default: native tab width)'),
+    clipRef: z.string().optional().describe('Snapshot ref of the element to crop to (main frame only)'),
+    clip: z.object({
+      x: z.number(), y: z.number(),
+      width: z.number().int().min(1), height: z.number().int().min(1),
+    }).optional().describe('CSS-px box in the main frame to crop to'),
+  },
+  async ({ tabId, maxWidth, clipRef, clip }) => {
+    const r = await bridgeCall('screenshot', { tabId, maxWidth, clipRef, clip }, 45000);
     return { content: [{ type: 'image', data: r.data, mimeType: r.mimeType }] };
+  });
+
+tool('browser_element_src',
+  'Return the image src or link href of a snapshot element (nearest <img> inside it, or the element itself).',
+  { tabId, ref: z.string().describe('Snapshot ref, e.g. e12') },
+  async (a) => json(await bridgeCall('src', a)));
+
+tool('browser_fetch_image',
+  'Download a URL that is on an allowed host, bypassing page rendering. Without saveTo: images return as MCP image content, ' +
+  'anything else returns {mimeType, bytes}. With saveTo: bytes are written to <saveTo>/<name> and the path is returned; ' +
+  'read:true also returns image content so the caller can choose to look at it or not.',
+  {
+    url: z.string().describe('Absolute http(s) URL'),
+    saveTo: z.string().optional().describe('Absolute folder path to write the bytes into; omit to return image content directly'),
+    read: z.boolean().optional().describe('With saveTo: also return the image as MCP image content'),
+    tabId: z.number().int().optional().describe('Required for blob: URLs: the tab whose page realm holds the blob'),
+  },
+  async ({ url, saveTo, read, tabId }) => {
+    if (url.startsWith('blob:') && !tabId) {
+      throw new Error('blob: URLs need tabId: the blob lives in that tab\'s page realm');
+    }
+    const r = url.startsWith('blob:')
+      ? await bridgeCall('fetchBlob', { url, tabId }, 60000)
+      : await bridgeCall('fetchImage', { url }, 60000);
+    const isImage = r.mimeType.startsWith('image/');
+    if (!saveTo) {
+      if (!isImage) return json({ mimeType: r.mimeType, bytes: r.bytes });
+      return { content: [{ type: 'image', data: r.data, mimeType: r.mimeType }] };
+    }
+    const buf = Buffer.from(r.data, 'base64');
+    const ext = (r.mimeType.split('/')[1] || 'bin').trim();
+    const base = (url.split('/').pop() || '').split('?')[0].replace(/[^A-Za-z0-9._-]/g, '_');
+    const name = base.includes('.') ? base : `${base || 'image'}.${ext}`;
+    const target = path.join(saveTo, name);
+    fs.writeFileSync(target, buf);
+    const out = json({ path: target, mimeType: r.mimeType, bytes: buf.length }).content;
+    if (read && isImage) out.push({ type: 'image', data: r.data, mimeType: r.mimeType });
+    return { content: out };
   });
 
 tool('browser_wait',

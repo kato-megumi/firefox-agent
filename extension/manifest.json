@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Browser Agent Bridge",
-  "version": "0.1.0",
+  "version": "0.1.3",
   "description": "Lets a local MCP server (an AI agent) read and operate tabs, only on sites you explicitly allow.",
 
   "browser_specific_settings": {

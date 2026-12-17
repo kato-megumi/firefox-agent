@@ -8,6 +8,22 @@ let retryTimer = null;
 const state = { connected: false, lastError: '' };
 const agentTabs = new Set(); // tabs opened by the agent (the only ones it may close)
 
+// Pure geometry for screenshot clip/downscale: box is a CSS-px rect in the main frame
+// (null for full viewport), innerWidth is the main-frame viewport width in CSS px.
+function captureGeometry(bmpW, bmpH, box, innerWidth, maxWidth) {
+  let sx = 0, sy = 0, sw = bmpW, sh = bmpH;
+  if (box) {
+    const s = bmpW / innerWidth;
+    sx = Math.max(0, Math.round(box.x * s));
+    sy = Math.max(0, Math.round(box.y * s));
+    sw = Math.min(bmpW - sx, Math.round((box.width || 1) * s));
+    sh = Math.min(bmpH - sy, Math.round((box.height || 1) * s));
+    if (sw < 1 || sh < 1) throw new Error('Clip region is empty');
+  }
+  const scale = maxWidth ? Math.min(1, maxWidth / sw) : 1;
+  return { sx, sy, sw, sh, w: Math.max(1, Math.round(sw * scale)), h: Math.max(1, Math.round(sh * scale)) };
+}
+
 async function getConfig() {
   const stored = await browser.storage.local.get(Object.keys(FFA_DEFAULTS));
   return { ...FFA_DEFAULTS, ...stored };
@@ -297,7 +313,49 @@ async function handle(method, p) {
       const dataUrl = await browser.tabs.captureTab(p.tabId, { format: 'jpeg', quality: 70 });
       const m = /^data:([^;]+);base64,(.*)$/.exec(dataUrl);
       if (!m) throw new Error('Unexpected screenshot format');
-      return { mimeType: m[1], data: m[2] };
+      const maxWidth = p.maxWidth || 0;
+      const clip = p.clip || null;
+      const clipRef = p.clipRef || null;
+      if (!maxWidth && !clip && !clipRef) return { mimeType: m[1], data: m[2] };
+      // Re-encode through a canvas so the result fits the MCP image ingest cap: optional clip
+      // (snapshot ref or CSS-px box in the main frame) and optional downscale to maxWidth.
+      const bin = atob(m[2]);
+      const src = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) src[i] = bin.charCodeAt(i);
+      const bmp = await createImageBitmap(new Blob([src], { type: m[1] }));
+      let box = clip;
+      if (clipRef) box = await callContent(p.tabId, cfg, { cmd: 'rect', ref: clipRef }, 0);
+      const met = box ? await callContent(p.tabId, cfg, { cmd: 'metrics' }, 0) : null;
+      const { sx, sy, sw, sh, w, h } = captureGeometry(bmp.width, bmp.height, box, met ? met.innerWidth : 0, maxWidth);
+      const canvas = new OffscreenCanvas(w, h);
+      canvas.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, w, h);
+      const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 85 });
+      const out = new Uint8Array(await blob.arrayBuffer());
+      let acc = '';
+      for (let i = 0; i < out.length; i += 0x8000) acc += String.fromCharCode.apply(null, out.subarray(i, i + 0x8000));
+      return { mimeType: 'image/jpeg', data: btoa(acc), width: w, height: h };
+    }
+
+    case 'fetchImage': {
+      if (p.tabId) await allowedTab(p.tabId, cfg);
+      if (!ffaUrlAllowed(p.url, cfg.allowedHosts)) throw new Error('URL not in allowed hosts: ' + p.url);
+      const res = await fetch(p.url);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const mime = (res.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim();
+      const out = new Uint8Array(await res.arrayBuffer());
+      let acc = '';
+      for (let i = 0; i < out.length; i += 0x8000) acc += String.fromCharCode.apply(null, out.subarray(i, i + 0x8000));
+      return { mimeType: mime, data: btoa(acc), bytes: out.length };
+    }
+
+    case 'src': {
+      await allowedTab(p.tabId, cfg);
+      return callContent(p.tabId, cfg, { cmd: 'src', ref: p.ref }, p.frameId || 0);
+    }
+
+    case 'fetchBlob': {
+      await allowedTab(p.tabId, cfg);
+      return callContent(p.tabId, cfg, { cmd: 'fetchBlob', url: p.url }, p.frameId || 0);
     }
 
     case 'frames': {
@@ -439,3 +497,6 @@ async function handle(method, p) {
 }
 
 connect();
+
+// Test hook: undefined inside Firefox, so the browser never sees this.
+if (typeof module !== 'undefined' && module.exports) module.exports = { captureGeometry };
