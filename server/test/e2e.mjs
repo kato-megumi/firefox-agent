@@ -171,7 +171,7 @@ try {
   // ── 1. Server-side security (no browser needed) ────────────────────────────
   console.log('Server security');
   const tools = (await client.listTools()).tools.map((t) => t.name);
-  check('exposes 15 browser_* tools', tools.length === 15 && tools.every((n) => n.startsWith('browser_')), tools.join(','));
+  check('exposes 17 browser_* tools', tools.length === 17 && tools.every((n) => n.startsWith('browser_')), tools.join(','));
 
   const wsAttempt = (headers, authToken) => new Promise((resolve) => {
     const ws = new WebSocket(`ws://127.0.0.1:${BRIDGE_PORT}/agent`, { headers });

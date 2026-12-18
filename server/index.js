@@ -14,6 +14,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { assertFetchImageArgs, resolveImageSavePath } from './fetch-image.js';
 
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.FIREFOX_AGENT_PORT || 17655);
@@ -578,16 +579,15 @@ tool('browser_fetch_image',
   'anything else returns {mimeType, bytes}. With saveTo: bytes are written to <saveTo>/<name> and the path is returned; ' +
   'read:true also returns image content so the caller can choose to look at it or not.',
   {
-    url: z.string().describe('Absolute http(s) URL'),
-    saveTo: z.string().optional().describe('Absolute folder path to write the bytes into; omit to return image content directly'),
+    url: z.string().describe('Absolute http(s) or blob: URL'),
+    saveTo: z.string().optional().describe('Existing absolute folder path to write the bytes into; omit to return image content directly'),
     read: z.boolean().optional().describe('With saveTo: also return the image as MCP image content'),
     tabId: z.number().int().optional().describe('Required for blob: URLs: the tab whose page realm holds the blob'),
   },
   async ({ url, saveTo, read, tabId }) => {
-    if (url.startsWith('blob:') && !tabId) {
-      throw new Error('blob: URLs need tabId: the blob lives in that tab\'s page realm');
-    }
-    const r = url.startsWith('blob:')
+    const protocol = assertFetchImageArgs(url, tabId);
+    if (saveTo !== undefined) resolveImageSavePath(saveTo, url, 'application/octet-stream');
+    const r = protocol === 'blob:'
       ? await bridgeCall('fetchBlob', { url, tabId }, 60000)
       : await bridgeCall('fetchImage', { url }, 60000);
     const isImage = r.mimeType.startsWith('image/');
@@ -596,10 +596,7 @@ tool('browser_fetch_image',
       return { content: [{ type: 'image', data: r.data, mimeType: r.mimeType }] };
     }
     const buf = Buffer.from(r.data, 'base64');
-    const ext = (r.mimeType.split('/')[1] || 'bin').trim();
-    const base = (url.split('/').pop() || '').split('?')[0].replace(/[^A-Za-z0-9._-]/g, '_');
-    const name = base.includes('.') ? base : `${base || 'image'}.${ext}`;
-    const target = path.join(saveTo, name);
+    const target = resolveImageSavePath(saveTo, url, r.mimeType);
     fs.writeFileSync(target, buf);
     const out = json({ path: target, mimeType: r.mimeType, bytes: buf.length }).content;
     if (read && isImage) out.push({ type: 'image', data: r.data, mimeType: r.mimeType });

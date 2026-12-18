@@ -42,7 +42,9 @@ Then ask Claude to use the `browser_*` tools (try `browser_status` first).
 | `browser_snapshot` | Page outline: headings, text, and every control with a ref like `[e12]` |
 | `browser_text` | Plain visible text; can be limited to one element, or to the text after the last occurrence of a marker |
 | `browser_click` / `browser_type` / `browser_key` / `browser_scroll` | Act on an element, given by ref **or by name** |
-| `browser_screenshot` | JPEG of the visible area |
+| `browser_screenshot` | JPEG of the visible area; supports `maxWidth` downscaling and `clipRef`/`clip` cropping |
+| `browser_element_src` | Return the `src` or `href` of a snapshot element (nearest `<img>` inside it, or the element itself) |
+| `browser_fetch_image` | Fetch an `http(s):` or `blob:` URL on an allowed host; returns image content or writes to `saveTo` |
 | `browser_paginate` | Click a next/previous control N times in one call and collect an excerpt of each page (waits for each page to settle) |
 | `browser_frames` | List a tab's iframes; pass the `frameId` to snapshot/text/click/type/key/scroll/wait to work inside one |
 | `browser_wait` | Wait until text appears and/or disappears and/or the page stops changing, and optionally return the text |
@@ -104,7 +106,7 @@ The extension can see every site you are logged in to, so it is deliberately res
 - **Prompt-injection hygiene.** Page content is labelled untrusted in tool output and the tool
   descriptions tell the model never to follow instructions found in it. That reduces the risk but does not remove
   it — only allow sites you trust, and keep sensitive sites (mail, banking, admin consoles) off the list.
-- No raw JavaScript execution, no cookie access, no file access: those are intentionally not offered.
+- No raw JavaScript execution, no cookie access, and no extension file access: those are intentionally not offered (`browser_fetch_image` with `saveTo` writes only the fetched asset into an existing directory supplied by the MCP caller).
 
 ## Limitations
 
@@ -136,7 +138,8 @@ Open the resulting `.xpi` in Zen. The manifest already declares no data collecti
 
 ```sh
 cd server && npm install
-npm run e2e        # real headless Zen + temporary profile + local fixture site; 100 checks
+npm test           # fast unit tests (captureGeometry, fetch-image path/URL checks)
+npm run e2e        # real headless Zen + temporary profile + local fixture site
 npx web-ext@10 lint --source-dir ../extension
 ```
 

@@ -475,6 +475,9 @@
 
   // blob: URLs live in the page realm only, so the bytes must be read here, not from background.
   async function fetchBlob(msg) {
+    if (typeof msg.url !== 'string' || !msg.url.startsWith('blob:')) {
+      throw new Error('fetchBlob only accepts blob: URLs');
+    }
     const res = await fetch(msg.url);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const buf = new Uint8Array(await res.arrayBuffer());

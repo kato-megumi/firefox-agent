@@ -13,11 +13,17 @@ const agentTabs = new Set(); // tabs opened by the agent (the only ones it may c
 function captureGeometry(bmpW, bmpH, box, innerWidth, maxWidth) {
   let sx = 0, sy = 0, sw = bmpW, sh = bmpH;
   if (box) {
+    if (!Number.isFinite(innerWidth) || innerWidth <= 0) throw new Error('Invalid viewport width');
+    if (!(box.width > 0) || !(box.height > 0)) throw new Error('Clip region is empty');
     const s = bmpW / innerWidth;
-    sx = Math.max(0, Math.round(box.x * s));
-    sy = Math.max(0, Math.round(box.y * s));
-    sw = Math.min(bmpW - sx, Math.round((box.width || 1) * s));
-    sh = Math.min(bmpH - sy, Math.round((box.height || 1) * s));
+    const x1 = Math.max(0, Math.round(box.x * s));
+    const y1 = Math.max(0, Math.round(box.y * s));
+    const x2 = Math.min(bmpW, Math.round((box.x + box.width) * s));
+    const y2 = Math.min(bmpH, Math.round((box.y + box.height) * s));
+    sx = x1;
+    sy = y1;
+    sw = x2 - x1;
+    sh = y2 - y1;
     if (sw < 1 || sh < 1) throw new Error('Clip region is empty');
   }
   const scale = maxWidth ? Math.min(1, maxWidth / sw) : 1;
@@ -107,17 +113,19 @@ async function onSocketMessage(sock, raw) {
   }
 }
 
-browser.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local') connect();
-});
+if (typeof browser !== 'undefined') {
+  browser.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local') connect();
+  });
 
-browser.tabs.onRemoved.addListener((tabId) => agentTabs.delete(tabId));
+  browser.tabs.onRemoved.addListener((tabId) => agentTabs.delete(tabId));
 
-browser.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === 'getState') return Promise.resolve({ ...state });
-  if (msg && msg.type === 'reconnect') { connect(); return Promise.resolve({ ok: true }); }
-  return undefined;
-});
+  browser.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === 'getState') return Promise.resolve({ ...state });
+    if (msg && msg.type === 'reconnect') { connect(); return Promise.resolve({ ok: true }); }
+    return undefined;
+  });
+}
 
 // ── Allowed-site enforcement ─────────────────────────────────────────────────
 
@@ -340,6 +348,9 @@ async function handle(method, p) {
       if (p.tabId) await allowedTab(p.tabId, cfg);
       if (!ffaUrlAllowed(p.url, cfg.allowedHosts)) throw new Error('URL not in allowed hosts: ' + p.url);
       const res = await fetch(p.url);
+      if (res.url && !ffaUrlAllowed(res.url, cfg.allowedHosts)) {
+        throw new Error('Redirected URL not in allowed hosts: ' + res.url);
+      }
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const mime = (res.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim();
       const out = new Uint8Array(await res.arrayBuffer());
@@ -496,7 +507,7 @@ async function handle(method, p) {
   }
 }
 
-connect();
+if (typeof browser !== 'undefined') connect();
 
 // Test hook: undefined inside Firefox, so the browser never sees this.
 if (typeof module !== 'undefined' && module.exports) module.exports = { captureGeometry };
